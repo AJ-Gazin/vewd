@@ -1622,6 +1622,16 @@ app.registerExtension({
 
             const output = detail?.output;
 
+            // Skip captures from PreviewImage / Vewd itself. PreviewImage re-emits
+            // whatever it received as ui.images, so capturing it would loop Vewd's
+            // own output back into its grid and hijack selection every run.
+            try {
+                if (lastPromptData && detail?.node) {
+                    const cls = lastPromptData[String(detail.node)]?.class_type;
+                    if (cls === "Vewd" || cls === "PreviewImage") return;
+                }
+            } catch (e) {}
+
             // Resolve seed from the dependency chain of the node that produced output
             try {
                 if (lastPromptData && detail?.node) {
