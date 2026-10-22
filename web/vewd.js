@@ -1851,10 +1851,16 @@ app.registerExtension({
         // Links are restored after nodeCreated on workflow load — check on next tick.
         setTimeout(updatePrefixLock, 0);
 
-        node.addDOMWidget("vewd_ui", "custom", widget.el, {
+        const domWidget = node.addDOMWidget("vewd_ui", "custom", widget.el, {
             serialize: false,
             hideOnZoom: false,
         });
+        // Local patch: keep the grid sized to the node. The frontend's right-side
+        // parameters panel draws unknown "custom" DOM widgets via its canvas fallback,
+        // which writes the panel width into widget.width; the canvas overlay then sizes
+        // the element from widget.width instead of the node width, and never resets it.
+        Object.defineProperty(domWidget, "width", { get: () => undefined, set: () => {} });
+        // --- end local patch ---
 
         // Hide default widgets — folder path stretches the node too wide
         // Store refs then remove from widgets array so LiteGraph won't render them
