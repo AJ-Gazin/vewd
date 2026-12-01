@@ -1674,6 +1674,9 @@ app.registerExtension({
             }
 
             function addOutput(item, fallbackType, thumbnail = null, extraData = null) {
+                // Local patch: files in the input folder are a loader's preview of its
+                // source (core Load Video emits one), never something a run produced.
+                if (item.type === "input") return;
                 const key = `${item.filename}_${item.subfolder || ""}`;
                 if (globalVewdWidget.seenImages.has(key)) return;
                 globalVewdWidget.seenImages.add(key);
