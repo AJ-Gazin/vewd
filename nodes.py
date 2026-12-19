@@ -5,6 +5,7 @@ import base64
 import io
 import struct
 import hashlib
+import subprocess
 from datetime import datetime
 import numpy as np
 import torch
@@ -12,6 +13,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, PngImagePlugin
 import folder_paths
 import comfy.utils
+from comfy.cli_args import args
 from aiohttp import web
 from server import PromptServer
 
@@ -119,23 +121,18 @@ def extract_video_frames(video_path, max_frames=0):
     return torch.from_numpy(stacked)
 
 
-BINARY_EXTS = {'.glb', '.gltf', '.obj', '.ply', '.splat', '.stl'}
-MEDIA_EXTS = {'.mp4', '.webm', '.mov', '.avi', '.mkv', '.mp3', '.wav', '.ogg', '.flac', '.aac'}
-AUDIO_CONVERT_TO_MP3 = {'.flac', '.wav', '.ogg', '.aac'}  # Convert these to MP3 on save
+AUDIO_EXTS = {'.mp3', '.wav', '.ogg', '.flac', '.aac'}
+AUDIO_CONVERT_TO_MP3 = AUDIO_EXTS - {'.mp3'}  # Convert these to MP3 on save
 
 
 def copy_with_metadata(src_path, dst_path, seed=None):
     """Copy file, embedding seed as PNG metadata if applicable.
     For audio files in AUDIO_CONVERT_TO_MP3, converts to MP3 via ffmpeg.
-    For 3D model files and other non-PNG files, does a plain file copy."""
+    Other files are copied as they are."""
     ext = Path(src_path).suffix.lower()
-    if ext in BINARY_EXTS:
-        shutil.copy2(src_path, dst_path)
-        return
     # Convert audio to MP3
     if ext in AUDIO_CONVERT_TO_MP3:
         try:
-            import subprocess
             result = subprocess.run(
                 ["ffmpeg", "-y", "-i", str(src_path), "-codec:a", "libmp3lame", "-q:a", "2", str(dst_path)],
                 capture_output=True, timeout=30
@@ -147,9 +144,6 @@ def copy_with_metadata(src_path, dst_path, seed=None):
             print(f"[Vewd] ffmpeg not available, copying as-is: {e}")
         # Fallback: copy original if ffmpeg fails
         shutil.copy2(src_path, Path(str(dst_path).rsplit('.', 1)[0] + ext))
-        return
-    if ext in MEDIA_EXTS:
-        shutil.copy2(src_path, dst_path)
         return
     if seed and ext == '.png':
         try:
@@ -411,12 +405,7 @@ class Vewd:
                 # Without this the input-mode temp file has no graph, so a later save
                 # produces a seed-only PNG (no prompt/workflow for metadata readers).
                 metadata = None
-                try:
-                    from comfy.cli_args import args as _comfy_args
-                    disable_meta = getattr(_comfy_args, "disable_metadata", False)
-                except Exception:
-                    disable_meta = False
-                if not disable_meta:
+                if not args.disable_metadata:
                     metadata = PngImagePlugin.PngInfo()
                     if prompt is not None:
                         metadata.add_text("prompt", json.dumps(prompt))
@@ -729,7 +718,6 @@ def generate_waveform(audio_path, width=256, height=256):
     Uses ffmpeg to decode to raw PCM, then draws the waveform.
     Color is deterministic per filename for consistency."""
     try:
-        import subprocess
         # Decode audio to raw 16-bit mono PCM via ffmpeg
         result = subprocess.run(
             ["ffmpeg", "-i", str(audio_path), "-f", "s16le", "-ac", "1", "-ar", "22050", "-"],
