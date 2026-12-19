@@ -62,19 +62,10 @@ try:
     HAS_CV2 = True
 except ImportError:
     HAS_CV2 = False
-    print("[Vewd] cv2 not available — video frame extraction disabled, will use screenshot fallback")
+    print("[Vewd] cv2 not available: selected videos are left out of the output")
 
-# Store latest screenshot per node for IMAGE output (splat fallback)
+# Latest splat viewer screenshot per node; a selected splat outputs it
 _screenshot_store = {}
-
-# Store active video file info per node for full-frame extraction
-_video_store = {}
-
-# Store active image file info per node for direct-from-disk loading
-_image_store = {}
-
-# Store batch of selected media items per node for multi-frame output
-_batch_store = {}
 
 
 # --- Local patch: contained media lookup ---
@@ -118,6 +109,43 @@ def extract_video_frames(video_path, max_frames=0):
     # Stack to (N, H, W, 3) float32 normalized
     stacked = np.stack(frames, axis=0).astype(np.float32) / 255.0
     return torch.from_numpy(stacked)
+
+
+def image_to_tensor(img):
+    return torch.from_numpy(np.array(img.convert("RGB")).astype(np.float32) / 255.0).unsqueeze(0)
+
+
+# --- Local patch: the grid selection as the output ---
+# The frontend adds the selection to the queued prompt as `selected_media`, and only
+# when something consumes Vewd's output. Images and videos load from disk, a splat
+# outputs its viewer's latest screenshot, and every item is fitted to the first one's
+# size so they form one batch.
+def load_selection(items, node_id, max_frames):
+    tensors = []
+    for item in items:
+        media_type = item.get("media_type")
+        if media_type == "splat":
+            if node_id in _screenshot_store:
+                tensors.append(image_to_tensor(Image.open(io.BytesIO(_screenshot_store[node_id]))))
+            continue
+        if media_type not in ("image", "video") or (media_type == "video" and not HAS_CV2):
+            continue
+        path = resolve_media(item.get("filename", ""), item.get("subfolder", ""), item.get("type", "temp"))
+        if path is None:
+            print(f"[Vewd] Selected file not found: {item.get('filename', '')}")
+        elif media_type == "video":
+            tensors.append(extract_video_frames(path, max_frames))
+        else:
+            tensors.append(image_to_tensor(Image.open(path)))
+    if not tensors:
+        return None
+    height, width = tensors[0].shape[1:3]
+    batch = torch.cat([t if t.shape[1:3] == (height, width) else
+                       comfy.utils.common_upscale(t.movedim(-1, 1), width, height, "bilinear", "disabled").movedim(1, -1)
+                       for t in tensors], dim=0)
+    print(f"[Vewd] Batch: {batch.shape[0]} frames ({width}x{height})")
+    return batch
+# --- end local patch ---
 
 
 AUDIO_EXTS = {'.mp3', '.wav', '.ogg', '.flac', '.aac'}
@@ -186,6 +214,7 @@ class Vewd:
                 # input = show only the tensor wired into this node's `input` socket
                 "capture": (["auto", "input"], {"default": "auto", "tooltip": "auto = capture all workflow images; input = only the wired input"}),
                 # --- end local patch ---
+                # Local patch: hidden in the UI; the frontend sets it in the queued prompt (see load_selection)
                 "selected_media": ("STRING", {"default": ""}),
                 # --- Local patch: wire-driven prefix (not in upstream) ---
                 # MUST stay last: appending keeps positional widget values of older
@@ -226,163 +255,17 @@ class Vewd:
         return float("NaN")
 
     def process(self, input=None, input_2=None, input_3=None, input_4=None, folder="", filename_prefix="vewd", prefix=None, max_frames=0, capture="auto", selected_media="", video=None, prompt=None, extra_pnginfo=None, unique_id=None):
-        folder = folder.strip('"')
         result = {"ui": {"vewd_images": []}}
-        img_tensor = None
-        node_key = str(unique_id) if unique_id else None
 
         # Local patch: all connected accumulate sockets, in order (used by capture="input")
         wired_inputs = [t for t in (input, input_2, input_3, input_4) if t is not None]
 
-        # Priority: wired input > selected_media widget > video store > image store > screenshot store > black fallback
-        # Passthrough output uses the first connected socket (keeps downstream stable).
+        # Passthrough output uses the first connected socket (keeps downstream stable);
+        # with nothing wired in, the output is the grid selection, else black.
         if wired_inputs:
             img_tensor = wired_inputs[0]
-
-        # --- Local patch: load the selection only when the output is connected ---
-        # Every queue syncs the grid selection to the stores below, so an unconnected
-        # output would still decode a selected video into RAM on each run. Muted and
-        # bypassed consumers are already absent from the API prompt.
-        output_used = any(isinstance(v, list) and len(v) == 2 and str(v[0]) == str(unique_id) and v[1] == 0
-                          for n in (prompt or {}).values() for v in n.get("inputs", {}).values())
-        if img_tensor is None and not output_used:
-            img_tensor = torch.zeros(1, 64, 64, 3)
-        # --- end local patch ---
-
-        # Parse selected_media widget (cloud-compatible passthrough)
-        # Supports array of items (multi-select → batch tensor) or single object (legacy)
-        if img_tensor is None and selected_media:
-            try:
-                parsed = json.loads(selected_media)
-                # Normalize to list
-                media_list = parsed if isinstance(parsed, list) else [parsed]
-
-                type_dirs = {
-                    "temp": folder_paths.get_temp_directory(),
-                    "output": folder_paths.get_output_directory(),
-                    "input": folder_paths.get_input_directory(),
-                }
-
-                loaded_tensors = []
-                target_size = None
-
-                for media_info in media_list:
-                    media_type = media_info.get("media_type", "")
-                    filename = media_info.get("filename", "")
-                    subfolder = media_info.get("subfolder", "")
-                    source_type = media_info.get("type", "temp")
-
-                    if not filename:
-                        continue
-
-                    base_dir = type_dirs.get(source_type, folder_paths.get_temp_directory())
-                    file_path = Path(base_dir) / subfolder / filename if subfolder else Path(base_dir) / filename
-
-                    if not file_path.exists():
-                        print(f"[Vewd] Widget: file not found: {file_path}")
-                        continue
-
-                    if media_type == "video" and HAS_CV2:
-                        frames = extract_video_frames(file_path, max_frames)
-                        print(f"[Vewd] Widget: extracted {frames.shape[0]} frames from {file_path.name}")
-                        loaded_tensors.append(frames)
-                    elif media_type == "image" or file_path.suffix.lower() in ('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif'):
-                        img = Image.open(file_path).convert("RGB")
-                        # Resize to match first image (batch tensors must be same size)
-                        if target_size is None:
-                            target_size = img.size
-                        elif img.size != target_size:
-                            img = img.resize(target_size, Image.LANCZOS)
-                        img_array = np.array(img).astype(np.float32) / 255.0
-                        loaded_tensors.append(torch.from_numpy(img_array).unsqueeze(0))
-
-                if loaded_tensors:
-                    img_tensor = torch.cat(loaded_tensors, dim=0)
-                    print(f"[Vewd] Widget: batch of {img_tensor.shape[0]} frames ({img_tensor.shape[2]}x{img_tensor.shape[1]})")
-
-            except Exception as e:
-                print(f"[Vewd] Widget: selected_media parse failed: {e}")
-
-        # Batch store — multiple selected items via HTTP endpoint
-        if img_tensor is None and node_key and node_key in _batch_store:
-            batch_items = _batch_store[node_key]
-            loaded_tensors = []
-            for item in batch_items:
-                media_type = item.get("media_type", "")
-                filename = item.get("filename", "")
-                if not filename:
-                    continue
-                # Local patch: contained lookup
-                file_path = resolve_media(filename, item.get("subfolder", ""), item.get("type", "temp"))
-                if file_path is None:
-                    print(f"[Vewd] Batch: file not found: {filename}")
-                    continue
-                if media_type == "video" and HAS_CV2:
-                    frames = extract_video_frames(file_path, max_frames)
-                    loaded_tensors.append(frames)
-                elif media_type == "image" or file_path.suffix.lower() in ('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif'):
-                    img = Image.open(file_path).convert("RGB")
-                    img_array = np.array(img).astype(np.float32) / 255.0
-                    loaded_tensors.append(torch.from_numpy(img_array).unsqueeze(0))
-            if loaded_tensors:
-                # Local patch: a batch needs one size; fit every item (image or video) to the first
-                height, width = loaded_tensors[0].shape[1:3]
-                img_tensor = torch.cat([t if t.shape[1:3] == (height, width) else
-                                        comfy.utils.common_upscale(t.movedim(-1, 1), width, height, "bilinear", "disabled").movedim(1, -1)
-                                        for t in loaded_tensors], dim=0)
-                print(f"[Vewd] Batch: {img_tensor.shape[0]} frames ({img_tensor.shape[2]}x{img_tensor.shape[1]})")
-            # Clear batch after use so single-select works next time
-            del _batch_store[node_key]
-
-        if img_tensor is None and node_key and node_key in _video_store and HAS_CV2:
-            video_info = _video_store[node_key]
-            try:
-                # Local patch: contained lookup
-                video_path = resolve_media(video_info["filename"], video_info.get("subfolder", ""), video_info.get("type", "temp"))
-                if video_path is not None:
-                    img_tensor = extract_video_frames(video_path, max_frames)
-                    print(f"[Vewd] Extracted {img_tensor.shape[0]} frames from {video_path.name}")
-                else:
-                    print(f"[Vewd] Video file not found: {video_info['filename']}")
-            except Exception as e:
-                print(f"[Vewd] Video extraction failed: {e}")
-
-        if img_tensor is None and node_key and node_key in _image_store:
-            image_info = _image_store[node_key]
-            try:
-                # Local patch: contained lookup
-                img_path = resolve_media(image_info["filename"], image_info.get("subfolder", ""), image_info.get("type", "temp"))
-                if img_path is not None:
-                    img = Image.open(img_path).convert("RGB")
-                    img_array = np.array(img).astype(np.float32) / 255.0
-                    img_tensor = torch.from_numpy(img_array).unsqueeze(0)
-                    print(f"[Vewd] Loaded image from disk: {img_path.name} ({img.size[0]}x{img.size[1]})")
-                else:
-                    print(f"[Vewd] Image file not found: {image_info['filename']}")
-            except Exception as e:
-                print(f"[Vewd] Image load failed: {e}")
-
-        if img_tensor is None and node_key and node_key in _screenshot_store:
-            img_data = _screenshot_store[node_key]
-            try:
-                img = Image.open(io.BytesIO(img_data)).convert("RGB")
-                img_array = np.array(img).astype(np.float32) / 255.0
-                img_tensor = torch.from_numpy(img_array).unsqueeze(0)
-            except Exception as e:
-                print(f"[Vewd] Failed to load screenshot: {e}")
-
-        # Legacy fallback: try any screenshot if node-specific not found
-        if img_tensor is None and _screenshot_store:
-            latest_key = max(_screenshot_store.keys())
-            img_data = _screenshot_store[latest_key]
-            try:
-                img = Image.open(io.BytesIO(img_data)).convert("RGB")
-                img_array = np.array(img).astype(np.float32) / 255.0
-                img_tensor = torch.from_numpy(img_array).unsqueeze(0)
-            except Exception as e:
-                print(f"[Vewd] Failed to load screenshot: {e}")
-
-        # Always return an image tensor (black 512x512 fallback)
+        else:
+            img_tensor = load_selection(json.loads(selected_media or "[]"), str(unique_id), max_frames)
         if img_tensor is None:
             img_tensor = torch.zeros(1, 512, 512, 3)
 
@@ -614,86 +497,6 @@ async def upload_screenshot(request):
 
         img_bytes = base64.b64decode(image_data)
         _screenshot_store[node_id] = img_bytes
-
-        # Non-video content is now active — clear video store for this node
-        _video_store.pop(node_id, None)
-
-        return web.json_response({"success": True})
-    except Exception as e:
-        return web.json_response({"success": False, "error": str(e)})
-
-
-# Batch selection endpoint — stores multiple selected media items for batch output
-@PromptServer.instance.routes.post("/vewd/set_batch")
-async def set_batch(request):
-    try:
-        data = await request.json()
-        node_id = str(data.get("node_id", ""))
-        items = data.get("items", [])
-
-        if not node_id:
-            return web.json_response({"success": False, "error": "Missing node_id"})
-
-        if not items:
-            _batch_store.pop(node_id, None)
-            return web.json_response({"success": True, "cleared": True})
-
-        _batch_store[node_id] = items
-        return web.json_response({"success": True, "count": len(items)})
-    except Exception as e:
-        return web.json_response({"success": False, "error": str(e)})
-
-
-# Video file info endpoint — stores which video file is active for frame extraction
-@PromptServer.instance.routes.post("/vewd/set_video")
-async def set_video(request):
-    try:
-        data = await request.json()
-        node_id = str(data.get("node_id", ""))
-        filename = data.get("filename", "")
-
-        if not node_id:
-            return web.json_response({"success": False, "error": "Missing node_id"})
-
-        if not filename:
-            # Clear video info for this node
-            _video_store.pop(node_id, None)
-            return web.json_response({"success": True, "cleared": True})
-
-        _video_store[node_id] = {
-            "filename": filename,
-            "subfolder": data.get("subfolder", ""),
-            "type": data.get("type", "temp"),
-        }
-
-        return web.json_response({"success": True})
-    except Exception as e:
-        return web.json_response({"success": False, "error": str(e)})
-
-
-# Image file info endpoint — stores which image is selected for direct loading
-@PromptServer.instance.routes.post("/vewd/set_image")
-async def set_image(request):
-    try:
-        data = await request.json()
-        node_id = str(data.get("node_id", ""))
-        filename = data.get("filename", "")
-
-        if not node_id:
-            return web.json_response({"success": False, "error": "Missing node_id"})
-
-        if not filename:
-            _image_store.pop(node_id, None)
-            return web.json_response({"success": True, "cleared": True})
-
-        _image_store[node_id] = {
-            "filename": filename,
-            "subfolder": data.get("subfolder", ""),
-            "type": data.get("type", "temp"),
-        }
-
-        # Image selected — clear video store for this node
-        _video_store.pop(node_id, None)
 
         return web.json_response({"success": True})
     except Exception as e:

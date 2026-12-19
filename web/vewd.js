@@ -3,9 +3,9 @@ import { api } from "../../scripts/api.js";
 
 console.log("[Vewd] Extension loaded");
 
-// Local patch: cloud detection. Save, export and the output stores need the server's
-// disk, which a LAN host (private address, .local/.lan name, single-label name) has
-// too; only other hosts count as cloud.
+// Local patch: cloud detection. Save, export, the waveform cache and splat screenshots
+// need the server's disk, which a LAN host (private address, .local/.lan name,
+// single-label name) has too; only other hosts count as cloud.
 function isLocalHost(host) {
     return /^(localhost|\[?::1\]?|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|169\.254\.\d+\.\d+)$/.test(host)
         || /\.(localhost|local|lan)$/.test(host) || !host.includes(".");
@@ -619,53 +619,6 @@ function createVewdWidget(node) {
         update();
     }
 
-    function sendVideoInfo(media) {
-        if (isCloud) return;
-        const info = {
-            node_id: String(getNodeId()),
-            filename: media.filename,
-            subfolder: media.sourceInfo?.subfolder || "",
-            type: media.sourceInfo?.type || "temp",
-        };
-        api.fetchApi("/vewd/set_video", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(info)
-        }).catch(e => console.warn("[Vewd] Video info send failed:", e));
-    }
-
-    function clearVideoInfo() {
-        if (isCloud) return;
-        api.fetchApi("/vewd/set_video", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ node_id: String(getNodeId()), filename: "" })
-        }).catch(e => console.warn("[Vewd] Video info clear failed:", e));
-    }
-
-    function sendImageInfo(media) {
-        if (isCloud) return;
-        api.fetchApi("/vewd/set_image", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                node_id: String(getNodeId()),
-                filename: media.filename,
-                subfolder: media.sourceInfo?.subfolder || "",
-                type: media.sourceInfo?.type || "temp",
-            })
-        }).catch(e => console.warn("[Vewd] Image info send failed:", e));
-    }
-
-    function clearImageInfo() {
-        if (isCloud) return;
-        api.fetchApi("/vewd/set_image", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ node_id: String(getNodeId()), filename: "" })
-        }).catch(e => console.warn("[Vewd] Image info clear failed:", e));
-    }
-
     function sendScreenshot(dataUrl) {
         if (isCloud) return;
         api.fetchApi("/vewd/screenshot", {
@@ -788,19 +741,7 @@ function createVewdWidget(node) {
                             .catch(err => console.error("[Vewd] Failed to load splat data:", err));
                     }, { once: true });
                 }
-            } else if (media.type === "video") {
-                // For video, send file info for full-frame extraction
-                const el = pane.querySelector("video");
-                if (el) {
-                    el.addEventListener("loadeddata", () => sendVideoInfo(media), { once: true });
-                }
-            } else if (media.type === "image") {
-                // For images, send file info for direct-from-disk loading
-                clearVideoInfo();
-                sendImageInfo(media);
             } else if (media.type === "audio") {
-                clearVideoInfo();
-                clearImageInfo();
                 // Wire up custom audio player
                 const audio = pane.querySelector("audio");
                 const playBtn = pane.querySelector("[data-audio-play]");
@@ -834,9 +775,6 @@ function createVewdWidget(node) {
                         };
                     }
                 }
-            } else {
-                clearVideoInfo();
-                clearImageInfo();
             }
         }
 
@@ -1538,64 +1476,20 @@ function createVewdWidget(node) {
     });
     el.addEventListener("drop", handleDrop);
 
-    // Sync current selection to backend stores (called before workflow queue)
-    // Sets hidden widget value for cloud-compatible passthrough + HTTP endpoints for local
-    function syncToBackend() {
-        if (state.focusIndex < 0 || !state.images.length) return;
-        const media = state.images[state.focusIndex];
-        if (!media) return;
-
-        const sel = [...state.selected].sort((a, b) => a - b);
-        const items = sel.map(i => state.images[i]).filter(Boolean);
-
-        // Send batch selection via HTTP (works on local, synchronous to beat process())
-        if (!isCloud) {
-            try {
-                const xhr = new XMLHttpRequest();
-                xhr.open("POST", "/vewd/set_batch", false);
-                xhr.setRequestHeader("Content-Type", "application/json");
-                xhr.send(JSON.stringify({
-                    node_id: String(getNodeId()),
-                    items: items.map(m => ({
-                        media_type: m.type,
-                        filename: m.filename,
-                        subfolder: m.sourceInfo?.subfolder || "",
-                        type: m.sourceInfo?.type || "temp",
-                    }))
-                }));
-                console.log(`[Vewd] syncToBackend: ${items.length} items sent via batch endpoint`);
-            } catch (e) {
-                console.warn("[Vewd] syncToBackend failed:", e);
-            }
-
-            // Also set single-item endpoints for backward compat
-            if (media.type === "video") {
-                try {
-                    const xhr = new XMLHttpRequest();
-                    xhr.open("POST", "/vewd/set_video", false);
-                    xhr.setRequestHeader("Content-Type", "application/json");
-                    xhr.send(JSON.stringify({ node_id: String(getNodeId()), filename: media.filename, subfolder: media.sourceInfo?.subfolder || "", type: media.sourceInfo?.type || "temp" }));
-                } catch (e) {}
-            } else if (media.type === "image") {
-                try {
-                    const xhr = new XMLHttpRequest();
-                    xhr.open("POST", "/vewd/set_image", false);
-                    xhr.setRequestHeader("Content-Type", "application/json");
-                    xhr.send(JSON.stringify({ node_id: String(getNodeId()), filename: media.filename, subfolder: media.sourceInfo?.subfolder || "", type: media.sourceInfo?.type || "temp" }));
-                } catch (e) {}
-            }
-        }
-
-        // Also set hidden widget for cloud passthrough
-        const hiddenWidgets = syncToBackend._hiddenWidgets;
-        if (hiddenWidgets && hiddenWidgets["selected_media"]) {
-            hiddenWidgets["selected_media"].value = JSON.stringify(items.map(m => ({
-                media_type: m.type,
-                filename: m.filename,
-                subfolder: m.sourceInfo?.subfolder || "",
-                type: m.sourceInfo?.type || "temp",
-            })));
-        }
+    // Local patch: the output's selection travels in the queued prompt as Vewd's
+    // selected_media input, and only when another node consumes Vewd's output.
+    function addSelectionToPrompt(prompt) {
+        const id = String(getNodeId());
+        const used = Object.values(prompt).some(n => Object.values(n.inputs || {}).some(v => Array.isArray(v) && String(v[0]) === id && v[1] === 0));
+        if (!prompt[id] || !used) return false;
+        const items = [...state.selected].sort((a, b) => a - b).map(i => state.images[i]);
+        prompt[id].inputs.selected_media = JSON.stringify(items.map(m => ({
+            media_type: m.type,
+            filename: m.filename,
+            subfolder: m.sourceInfo?.subfolder || "",
+            type: m.sourceInfo?.type || "temp",
+        })));
+        return true;
     }
 
     // Cloud: hide disk-dependent UI elements
@@ -1610,7 +1504,7 @@ function createVewdWidget(node) {
     }
 
     // Local patch: update exposed so per-workflow settings can redraw the toggles
-    return { el, addImage, addMedia, state, autoExportTagged, folderInput, prefixInput, seenImages, restoreState, persistState, syncToBackend, update };
+    return { el, addImage, addMedia, state, autoExportTagged, folderInput, prefixInput, seenImages, restoreState, persistState, addSelectionToPrompt, update };
 }
 
 // Global widget reference
@@ -1619,11 +1513,6 @@ let globalVewdWidget = null;
 // Register
 app.registerExtension({
     name: "vewd",
-
-    // Sync widget values BEFORE ComfyUI serializes the prompt
-    async beforeQueuePrompt() {
-        if (globalVewdWidget) globalVewdWidget.syncToBackend();
-    },
 
     async setup() {
         let lastSeed = null;
@@ -1635,10 +1524,11 @@ app.registerExtension({
             if (typeof url === 'string' && url.endsWith('/prompt') && options?.method === 'POST') {
                 try {
                     const body = JSON.parse(options.body);
-                    if (body.prompt) lastPromptData = body.prompt;
+                    if (body.prompt) {
+                        lastPromptData = body.prompt;
+                        if (globalVewdWidget?.addSelectionToPrompt(body.prompt)) options = { ...options, body: JSON.stringify(body) };
+                    }
                 } catch (e) {}
-                // Sync HTTP endpoints (local only — widget already set above)
-                if (globalVewdWidget) globalVewdWidget.syncToBackend();
             }
             return origFetchApi(url, options, ...rest);
         };
@@ -1950,8 +1840,6 @@ app.registerExtension({
                 }
             }
         }
-        // Attach hiddenWidgets to syncToBackend so it can access selected_media
-        widget.syncToBackend._hiddenWidgets = hiddenWidgets;
 
         // --- Local patch: per-workflow settings ---
         // folder, prefix and the auto/lock toggles live in node.properties, which is
