@@ -1039,8 +1039,14 @@ function createVewdWidget(node) {
             });
             const data = await res.json();
             if (data.success) {
-                showToast("SAVED!");
-                flashBtn(saveBtn);
+                // Local patch: report what was written; the server skips files it can't find
+                const missing = data.skipped?.length || 0;
+                if (data.count === 0) {
+                    showToast("Nothing saved: files not found", 3000);
+                } else {
+                    showToast(missing ? `Saved ${data.count}, ${missing} missing` : `Saved ${data.count} to ${data.folder}`, 3000);
+                    flashBtn(saveBtn);
+                }
             } else {
                 showToast("Save failed");
             }
