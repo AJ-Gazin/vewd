@@ -447,6 +447,7 @@ function createVewdWidget(node) {
         focusIndex: -1,
         selected: new Set(),
         tagged: new Set(),
+        exported: new Set(), // Local patch: vewdSeenKey of items auto-export already sent
         filterOn: false,
         typeFilter: "all",
         autoExport: false,
@@ -1082,12 +1083,18 @@ function createVewdWidget(node) {
     async function autoExportTagged() {
         if (isCloud || !state.autoExport || state.tagged.size === 0) return;
 
-        const toExport = state.images.filter((_, i) => state.tagged.has(i));
+        // Local patch: send only hearted items not exported yet. Re-sending the whole
+        // tagged set copied every earlier heart into selects/ again.
+        const toExport = state.images.filter((img, i) => state.tagged.has(i) && !state.exported.has(vewdSeenKey(img.filename, img.sourceInfo)));
+        if (!toExport.length) return;
+        const keys = toExport.map(img => vewdSeenKey(img.filename, img.sourceInfo));
+        keys.forEach(k => state.exported.add(k));
+        persistState();
         const folder = folderInput.value || "";
         const prefix = prefixInput.value || "vewd";
 
         try {
-            await api.fetchApi("/vewd/export", {
+            const res = await api.fetchApi("/vewd/export", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
@@ -1101,7 +1108,13 @@ function createVewdWidget(node) {
                     }))
                 })
             });
+            const data = await res.json();
+            if (!data.success) throw new Error(data.error);
+            if (data.skipped?.length) showToast(`Export: ${data.skipped.length} file${data.skipped.length > 1 ? "s" : ""} not found`);
         } catch (e) {
+            // Unmark, so the next heart retries them
+            keys.forEach(k => state.exported.delete(k));
+            persistState();
             console.error("[Vewd] Auto-export failed:", e);
         }
     }
@@ -1194,6 +1207,7 @@ function createVewdWidget(node) {
         state.focusIndex = -1;
         state.selected.clear();
         state.tagged.clear();
+        state.exported.clear();
         seenImages.clear();
         update();
         persistState();
@@ -1221,6 +1235,8 @@ function createVewdWidget(node) {
                 tagged: [...state.tagged],
                 seen: state.images.map(img => vewdSeenKey(img.filename, img.sourceInfo))
             };
+            // Local patch: only keys of items still in the grid, so the list stays bounded
+            data.exported = data.seen.filter(k => state.exported.has(k));
             localStorage.setItem("vewd_state", JSON.stringify(data));
         } catch (e) {
             console.warn("[Vewd] Failed to persist state:", e);
@@ -1398,6 +1414,7 @@ function createVewdWidget(node) {
             if (data.seen) {
                 data.seen.forEach(k => seenImages.add(k));
             }
+            (data.exported || []).forEach(k => state.exported.add(k)); // Local patch: auto-export bookkeeping
 
             // Select first image
             if (state.images.length > 0) {
@@ -1865,9 +1882,6 @@ app.registerExtension({
                     console.log("[Vewd] Unknown output key:", key, output[key]);
                 }
             });
-
-            // Auto-export hearted images after each generation
-            globalVewdWidget.autoExportTagged();
         });
     },
 
