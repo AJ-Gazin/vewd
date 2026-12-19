@@ -35,7 +35,10 @@ So: to change *what shows in the grid* → frontend listener. To change *how fil
 named/written* → the HTTP route handlers in `nodes.py`. To change *the passthrough
 tensor* → `Vewd.process`.
 
-There is a single global grid widget (`globalVewdWidget`); multiple Vewd nodes share it.
+Each Vewd node has its own grid widget (`node.vewdWidget`). The listener routes by
+`detail.node`: a Vewd node's own event goes to that node's grid, and any other node's
+output goes to every Vewd node in `auto` capture. Both look nodes up in the workflow on
+screen (`vewdNodes()`, subgraph interiors included) when the event arrives.
 
 ## Gotchas (learned the hard way)
 - **`OUTPUT_NODE = True` is required** for the node to be a terminal. Without it, a branch
@@ -51,7 +54,7 @@ There is a single global grid widget (`globalVewdWidget`); multiple Vewd nodes s
   (e.g. `max_frames` gets `capture`'s value). `forceInput` STRING = a socket, not a widget.
 - **`nodeCreated` runs before a loaded workflow is configured.** `node.id` and restored
   widget values aren't set yet — do **not** cache them there. Keep a live `node` reference
-  (`widget._node`) and read `node.id` / widget values at event time.
+  (`node.vewdWidget`, `vewdNodes()`) and read `node.id` / widget values at event time.
 - The widgets `folder`, `filename_prefix`, `selected_media` are spliced out of
   `node.widgets` in `nodeCreated`, so they are never saved in the workflow: a saved Vewd
   node's `widgets_values` is `[max_frames, capture, <DOM widget>]`. Tools that map
@@ -94,8 +97,10 @@ There is a single global grid widget (`globalVewdWidget`); multiple Vewd nodes s
   still resolve and drops the rest (and any whose recorded `mtime` no longer matches),
   remapping `tagged` indices. Without it, entries pointing into the wiped `temp/` come
   back as blank tiles.
-- Two Vewd nodes still feed the one global grid and share `vewd_state` in localStorage;
-  per-node grids would need per-node routing in the listener and per-node persisted state.
+- Grids are routed per node, but every Vewd node still persists to the one `vewd_state`
+  key in localStorage, so two Vewd nodes restore the same tiles after a reload. A Vewd
+  inside a subgraph gets tiles but adds no selection to the prompt: its prompt id is the
+  execution id (`12:44`), not `node.id`.
 - Save naming (`copy_selection`, shared by both routes): `/vewd/save` writes
   `prefix_NNN.ext` (seed kept in PNG metadata, not the name). `/vewd/export`
   (heart → `selects/`) writes `prefix_seed_NNN.ext`, or `prefix_<source stem>.ext`

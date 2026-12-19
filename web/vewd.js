@@ -1400,7 +1400,7 @@ function createVewdWidget(node) {
     function addSelectionToPrompt(prompt) {
         const id = String(getNodeId());
         const used = Object.values(prompt).some(n => Object.values(n.inputs || {}).some(v => Array.isArray(v) && String(v[0]) === id && v[1] === 0));
-        if (!prompt[id] || !used) return false;
+        if (prompt[id]?.class_type !== "Vewd" || !used) return false;
         const items = [...state.selected].sort((a, b) => a - b).map(i => state.images[i]);
         prompt[id].inputs.selected_media = JSON.stringify(items.map(m => ({
             media_type: m.type,
@@ -1426,8 +1426,23 @@ function createVewdWidget(node) {
     return { el, addMedia, state, folderInput, prefixInput, seenImages, restoreState, persistState, addSelectionToPrompt, update };
 }
 
-// Global widget reference
-let globalVewdWidget = null;
+// Local patch: per-node routing. Events and queued prompts go to the Vewd nodes of the
+// workflow on screen, subgraph interiors included, looked up when they happen. A shared
+// "last created widget" would point at a deleted node or one in another workflow tab.
+function vewdNodes() {
+    return [app.graph, ...(app.graph?.subgraphs?.values() ?? [])]
+        .flatMap(g => g?._nodes ?? []).filter(n => n.comfyClass === "Vewd" && n.vewdWidget);
+}
+
+// An executed event names its node by execution id: "44", or "12:44" inside subgraph node 12.
+function nodeByExecutionId(id) {
+    let graph = app.graph, node = null;
+    for (const part of String(id).split(":")) {
+        node = graph?.getNodeById(part);
+        graph = node?.subgraph;
+    }
+    return node;
+}
 
 // Register
 app.registerExtension({
@@ -1445,7 +1460,9 @@ app.registerExtension({
                     const body = JSON.parse(options.body);
                     if (body.prompt) {
                         lastPromptData = body.prompt;
-                        if (globalVewdWidget?.addSelectionToPrompt(body.prompt)) options = { ...options, body: JSON.stringify(body) };
+                        // Root-graph nodes only: a subgraph interior's prompt id is "12:44", not its node.id.
+                        const changed = vewdNodes().filter(n => n.graph === app.graph).map(n => n.vewdWidget.addSelectionToPrompt(body.prompt)).some(Boolean);
+                        if (changed) options = { ...options, body: JSON.stringify(body) };
                     }
                 } catch (e) {}
             }
@@ -1499,8 +1516,6 @@ app.registerExtension({
         }
 
         api.addEventListener("executed", ({ detail }) => {
-            if (!globalVewdWidget) return;
-
             const output = detail?.output;
 
             // Skip captures from PreviewImage. PreviewImage re-emits whatever it
@@ -1516,16 +1531,14 @@ app.registerExtension({
                 }
             } catch (e) {}
 
-            // Local patch: "input" capture mode — accept only this Vewd node's own
-            // emitted preview (the wired tensor); drop every other node's output.
-            // Read the combo value AND the node id LIVE from the node reference: on a
-            // loaded workflow ComfyUI restores the combo and assigns node.id only AFTER
-            // nodeCreated runs, so anything cached at creation time would be stale.
-            const vewdNode = globalVewdWidget._node;
-            const captureWidget = vewdNode?.widgets?.find(w => w.name === "capture");
-            const captureMode = captureWidget?.value ?? "auto";
-            if (captureMode === "input" &&
-                String(detail?.node) !== String(vewdNode?.id)) return;
+            // Local patch: per-node routing. A Vewd node's own event (input-mode previews,
+            // the video socket, the wired prefix) goes only to that node's grid. Any other
+            // node's output goes to every Vewd node in "auto" capture; "input" mode drops it.
+            const source = nodeByExecutionId(detail?.node);
+            const targets = source?.comfyClass === "Vewd"
+                ? [source.vewdWidget].filter(Boolean)
+                : vewdNodes().filter(n => (n.widgets?.find(w => w.name === "capture")?.value ?? "auto") !== "input").map(n => n.vewdWidget);
+            if (!targets.length) return;
 
             // Resolve seed from the dependency chain of the node that produced output
             try {
@@ -1542,8 +1555,8 @@ app.registerExtension({
                 // source (core Load Video emits one), never something a run produced.
                 if (item.type === "input") return;
                 const key = vewdSeenKey(item.filename, item);
-                if (globalVewdWidget.seenImages.has(key)) return;
-                globalVewdWidget.seenImages.add(key);
+                const fresh = targets.filter(w => !w.seenImages.has(key));
+                if (!fresh.length) return;
                 const mediaType = detectType(item.filename) !== "image" ? detectType(item.filename) : fallbackType;
                 const src = api.apiURL(`/view?filename=${encodeURIComponent(item.filename)}&subfolder=${encodeURIComponent(item.subfolder || "")}&type=${item.type || "temp"}&t=${Date.now()}`);
                 // For 3D models/splats, find source image from prompt graph if no thumbnail provided
@@ -1557,7 +1570,10 @@ app.registerExtension({
                 const sourceInfo = { subfolder: item.subfolder || "", type: item.type || "temp", seed: lastSeed };
                 if (item.mtime != null) sourceInfo.mtime = item.mtime;
                 if (extraData) Object.assign(sourceInfo, extraData);
-                globalVewdWidget.addMedia(src, item.filename, mediaType, sourceInfo, thumbnail);
+                for (const widget of fresh) {
+                    widget.seenImages.add(key);
+                    widget.addMedia(src, item.filename, mediaType, { ...sourceInfo }, thumbnail);
+                }
             }
 
             // Handle images (detect videos by extension)
@@ -1577,10 +1593,10 @@ app.registerExtension({
             }
 
             // Local patch: wire-driven prefix — upstream STRING sets the save prefix field
-            if (output?.vewd_prefix && globalVewdWidget.prefixInput) {
+            if (output?.vewd_prefix) {
                 // ui values arrive as lists; take the first element
                 const p = Array.isArray(output.vewd_prefix) ? output.vewd_prefix[0] : output.vewd_prefix;
-                if (p) globalVewdWidget.prefixInput.value = p;
+                if (p) targets.forEach(w => { w.prefixInput.value = p; });
             }
 
             // Handle GIFs (VHS nodes / Video Combine) — display as images so browsers loop them natively
@@ -1684,12 +1700,6 @@ app.registerExtension({
 
         const widget = createVewdWidget(node);
         node.vewdWidget = widget;
-        globalVewdWidget = widget;
-
-        // Local patch: keep a live node reference; the "input"-mode capture guard
-        // reads the capture combo value and node id from it at event time (caching
-        // either here is unsafe — a loaded workflow sets them only after this runs).
-        widget._node = node;
 
         // Local patch: when the prefix socket is wired, the wire drives the prefix —
         // disable the text field so it's clear the value comes from the wire (it gets
