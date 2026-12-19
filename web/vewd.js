@@ -1,8 +1,6 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
-console.log("[Vewd] Extension loaded");
-
 // Local patch: cloud detection. Save, export, the waveform cache and splat screenshots
 // need the server's disk, which a LAN host (private address, .local/.lan name,
 // single-label name) has too; only other hosts count as cloud.
@@ -429,6 +427,21 @@ async function generateWaveformClient(audioUrl, filename, width = 800, height = 
     return canvas.toDataURL("image/png");
 }
 
+const videoExts = [".mp4", ".webm", ".mov", ".avi", ".mkv"];
+const audioExts = [".mp3", ".wav", ".ogg", ".flac", ".aac"];
+const modelExts = [".glb", ".gltf", ".obj", ".stl"];
+const splatExts = [".ply", ".splat"];
+const imageExts = [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tiff", ".svg"];
+
+function detectType(filename) {
+    const ext = filename.slice(filename.lastIndexOf(".")).toLowerCase();
+    if (videoExts.includes(ext)) return "video";
+    if (audioExts.includes(ext)) return "audio";
+    if (splatExts.includes(ext)) return "splat";
+    if (modelExts.includes(ext)) return "model";
+    return "image";
+}
+
 // Local patch: video pass-in — dedupe key for the grid. Items that carry an mtime
 // (the video socket) key on it too, so a new file that reuses an old name is not
 // mistaken for the old one.
@@ -487,7 +500,7 @@ function createVewdWidget(node) {
             <span class="tagged-count">0</span>
             <button class="auto-export-btn">auto</button>
             <button class="download-btn">download</button>
-            <button class="save-btn">export</button>
+            <button class="save-btn">save</button>
             <button class="import-btn">import</button>
             <input type="file" class="import-input" multiple accept="image/*,video/*" style="display:none">
             <span style="margin-left:auto"></span>
@@ -598,10 +611,6 @@ function createVewdWidget(node) {
 
         update();
         persistState();
-    }
-
-    function addImage(src, filename) {
-        addMedia(src, filename, "image");
     }
 
     function handleClick(i, e) {
@@ -903,49 +912,6 @@ function createVewdWidget(node) {
         persistState();
     }
 
-    async function exportSelects() {
-        if (isCloud) return;
-        const toExport = state.selected.size > 0
-            ? state.images.filter((_, i) => state.selected.has(i))
-            : state.filterOn
-                ? state.images.filter((_, i) => state.tagged.has(i))
-                : [];
-
-        if (toExport.length === 0) {
-            showToast("No images to export");
-            return;
-        }
-
-        const folder = folderInput.value || "";
-        const prefix = prefixInput.value || "vewd";
-
-        try {
-            const res = await api.fetchApi("/vewd/export", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    folder: folder,
-                    prefix: prefix,
-                    images: toExport.map(img => ({
-                        filename: img.filename,
-                        subfolder: img.sourceInfo?.subfolder || "",
-                        type: img.sourceInfo?.type || "temp",
-                        seed: img.sourceInfo?.seed || null
-                    }))
-                })
-            });
-            const data = await res.json();
-            if (data.success) {
-                showToast(`Exported ${data.count} images`);
-                flashBtn(exportBtn);
-            } else {
-                showToast("Export failed");
-            }
-        } catch (e) {
-            showToast("Export failed");
-        }
-    }
-
     async function saveImages() {
         if (isCloud) return;
         const toSave = state.selected.size > 0
@@ -1170,17 +1136,15 @@ function createVewdWidget(node) {
         try {
             const data = {
                 images: state.images.map(img => ({
-                    src: img.src,
                     filename: img.filename,
                     type: img.type,
                     sourceInfo: img.sourceInfo || null,
                     thumbnail: img.thumbnail || null
                 })),
                 tagged: [...state.tagged],
-                seen: state.images.map(img => vewdSeenKey(img.filename, img.sourceInfo))
+                // Local patch: only keys of items still in the grid, so the list stays bounded
+                exported: state.images.map(img => vewdSeenKey(img.filename, img.sourceInfo)).filter(k => state.exported.has(k))
             };
-            // Local patch: only keys of items still in the grid, so the list stays bounded
-            data.exported = data.seen.filter(k => state.exported.has(k));
             localStorage.setItem("vewd_state", JSON.stringify(data));
         } catch (e) {
             console.warn("[Vewd] Failed to persist state:", e);
@@ -1190,34 +1154,7 @@ function createVewdWidget(node) {
     async function restoreState() {
         if (state.images.length > 0) return; // Already restored
         try {
-            // Use stable key (not node ID — node.id is unreliable at creation time)
-            let raw = localStorage.getItem("vewd_state");
-            // Migrate from old node-ID-keyed storage if needed
-            if (!raw) {
-                let best = null;
-                let bestKey = null;
-                for (let i = 0; i < localStorage.length; i++) {
-                    const key = localStorage.key(i);
-                    if (key && key.startsWith("vewd_state_")) {
-                        try {
-                            const parsed = JSON.parse(localStorage.getItem(key));
-                            if (parsed?.images?.length && (!best || parsed.images.length > best.images.length)) {
-                                best = parsed;
-                                bestKey = key;
-                            }
-                        } catch (e) {}
-                    }
-                }
-                if (best && bestKey) {
-                    raw = JSON.stringify(best);
-                    localStorage.setItem("vewd_state", raw);
-                }
-                // Clean up all old keys
-                for (let i = localStorage.length - 1; i >= 0; i--) {
-                    const key = localStorage.key(i);
-                    if (key && key.startsWith("vewd_state_")) localStorage.removeItem(key);
-                }
-            }
+            const raw = localStorage.getItem("vewd_state");
             if (!raw) return;
             const data = JSON.parse(raw);
             if (!data?.images?.length) return;
@@ -1249,7 +1186,6 @@ function createVewdWidget(node) {
                             return true;
                         });
                         data.tagged = (data.tagged || []).filter(i => newIndex.has(i)).map(i => newIndex.get(i));
-                        data.seen = data.images.map(saved => vewdSeenKey(saved.filename, saved.sourceInfo));
                         pruned = true;
                         console.log(`[Vewd] Dropped ${gone.size} restored items whose files are gone`);
                     }
@@ -1358,10 +1294,7 @@ function createVewdWidget(node) {
             // Restore tagged set
             (data.tagged || []).forEach(i => state.tagged.add(i + base));
 
-            // Repopulate seenImages
-            if (data.seen) {
-                data.seen.forEach(k => seenImages.add(k));
-            }
+            data.images.forEach(saved => seenImages.add(vewdSeenKey(saved.filename, saved.sourceInfo)));
             (data.exported || []).forEach(k => state.exported.add(k)); // Local patch: auto-export bookkeeping
 
             // Select first image, unless a newer tile already holds the selection
@@ -1383,21 +1316,7 @@ function createVewdWidget(node) {
     const importInput = el.querySelector(".import-input");
     const importBtn = el.querySelector(".import-btn");
 
-    const videoExts = [".mp4", ".webm", ".mov", ".avi", ".mkv"];
-    const audioExts = [".mp3", ".wav", ".ogg", ".flac", ".aac"];
-    const modelExts = [".glb", ".gltf", ".obj", ".stl"];
-    const splatExts = [".ply", ".splat"];
-    const imageExts = [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tiff", ".svg"];
     const allExts = [...imageExts, ...videoExts, ...audioExts, ...modelExts, ...splatExts];
-
-    function detectType(filename) {
-        const ext = filename.slice(filename.lastIndexOf(".")).toLowerCase();
-        if (videoExts.includes(ext)) return "video";
-        if (audioExts.includes(ext)) return "audio";
-        if (splatExts.includes(ext)) return "splat";
-        if (modelExts.includes(ext)) return "model";
-        return "image";
-    }
 
     async function importFiles(files) {
         for (const file of files) {
@@ -1504,7 +1423,7 @@ function createVewdWidget(node) {
     }
 
     // Local patch: update exposed so per-workflow settings can redraw the toggles
-    return { el, addImage, addMedia, state, autoExportTagged, folderInput, prefixInput, seenImages, restoreState, persistState, addSelectionToPrompt, update };
+    return { el, addMedia, state, folderInput, prefixInput, seenImages, restoreState, persistState, addSelectionToPrompt, update };
 }
 
 // Global widget reference
@@ -1618,20 +1537,6 @@ app.registerExtension({
                 console.warn("[Vewd] Seed lookup failed:", e);
             }
 
-            // Detect media type from filename extension
-            const videoExts = [".mp4", ".webm", ".mov", ".avi", ".mkv"];
-            const audioExts = [".mp3", ".wav", ".ogg", ".flac", ".aac"];
-            const modelExts = [".glb", ".gltf", ".obj", ".stl"];
-            const splatExts = [".ply", ".splat"];
-            function detectType(filename) {
-                const ext = filename.slice(filename.lastIndexOf(".")).toLowerCase();
-                if (videoExts.includes(ext)) return "video";
-                if (audioExts.includes(ext)) return "audio";
-                if (splatExts.includes(ext)) return "splat";
-                if (modelExts.includes(ext)) return "model";
-                return "image";
-            }
-
             function addOutput(item, fallbackType, thumbnail = null, extraData = null) {
                 // Local patch: files in the input folder are a loader's preview of its
                 // source (core Load Video emits one), never something a run produced.
@@ -1675,11 +1580,7 @@ app.registerExtension({
             if (output?.vewd_prefix && globalVewdWidget.prefixInput) {
                 // ui values arrive as lists; take the first element
                 const p = Array.isArray(output.vewd_prefix) ? output.vewd_prefix[0] : output.vewd_prefix;
-                if (p) {
-                    globalVewdWidget.prefixInput.value = p;
-                    // fire "input" so the localStorage persist + hidden-widget sync run
-                    globalVewdWidget.prefixInput.dispatchEvent(new Event("input"));
-                }
+                if (p) globalVewdWidget.prefixInput.value = p;
             }
 
             // Handle GIFs (VHS nodes / Video Combine) — display as images so browsers loop them natively
@@ -1775,14 +1676,6 @@ app.registerExtension({
                     }
                 });
             }
-
-            // Debug: log unknown output types to console
-            const knownKeys = new Set(["images", "gifs", "videos", "video", "audio", "audios", "audio_file", "audio_codes", "text", "mesh", "model_file", "GLB", "OBJ", "3d", "result", "vewd_images", "vewd_prefix", "vewd_videos", "ply_file", "filename", "file_size_mb", "extrinsics", "intrinsics"]);
-            Object.keys(output || {}).forEach(key => {
-                if (!knownKeys.has(key)) {
-                    console.log("[Vewd] Unknown output key:", key, output[key]);
-                }
-            });
         });
     },
 
@@ -1828,14 +1721,15 @@ app.registerExtension({
         Object.defineProperty(domWidget, "width", { get: () => undefined, set: () => {} });
         // --- end local patch ---
 
-        // Hide default widgets — folder path stretches the node too wide
-        // Store refs then remove from widgets array so LiteGraph won't render them
-        const hiddenWidgets = {};
+        // Hide default widgets — folder path stretches the node too wide. Removed from
+        // the widgets array so LiteGraph won't render (or serialize) them; the folder and
+        // prefix defaults seed the DOM fields below.
+        const defaults = {};
         if (node.widgets) {
             for (let i = node.widgets.length - 1; i >= 0; i--) {
                 const w = node.widgets[i];
                 if (w.name === "folder" || w.name === "filename_prefix" || w.name === "selected_media") {
-                    hiddenWidgets[w.name] = w;
+                    defaults[w.name] = w.value;
                     node.widgets.splice(i, 1);
                 }
             }
@@ -1846,12 +1740,11 @@ app.registerExtension({
         // saved with the node, so every workflow (and every Vewd node) keeps its own.
         // Upstream keys localStorage by `vewd_${node.id}`, but node.id is unassigned
         // this early, so that was one key shared by every Vewd node in every workflow.
-        // A new node starts from the last-used folder/prefix (falling back to that old
-        // shared key); configure() then overwrites these with a saved node's values.
-        const lastUsed = JSON.parse(localStorage.getItem("vewd_last_settings")
-            ?? localStorage.getItem(`vewd_${node.id}`) ?? "{}");
-        node.properties.save_folder ??= lastUsed.folder ?? hiddenWidgets["folder"]?.value ?? "";
-        node.properties.save_prefix ??= lastUsed.prefix ?? hiddenWidgets["filename_prefix"]?.value ?? "";
+        // A new node starts from the last-used folder/prefix; configure() then
+        // overwrites these with a saved node's values.
+        const lastUsed = JSON.parse(localStorage.getItem("vewd_last_settings") ?? "{}");
+        node.properties.save_folder ??= lastUsed.folder ?? defaults.folder ?? "";
+        node.properties.save_prefix ??= lastUsed.prefix ?? defaults.filename_prefix ?? "";
         node.properties.auto_export ??= false;
         node.properties.lock_selection ??= false;
 
@@ -1860,8 +1753,6 @@ app.registerExtension({
             widget.prefixInput.value = node.properties.save_prefix;
             widget.state.autoExport = !!node.properties.auto_export;
             widget.state.locked = !!node.properties.lock_selection;
-            if (hiddenWidgets["folder"]) hiddenWidgets["folder"].value = widget.folderInput.value;
-            if (hiddenWidgets["filename_prefix"]) hiddenWidgets["filename_prefix"].value = widget.prefixInput.value;
             widget.update();
         }
         applySettings();
@@ -1883,9 +1774,6 @@ app.registerExtension({
                 folder: node.properties.save_folder,
                 prefix: node.properties.save_prefix
             }));
-            // Also sync to hidden widgets for the backend
-            if (hiddenWidgets["folder"]) hiddenWidgets["folder"].value = widget.folderInput.value;
-            if (hiddenWidgets["filename_prefix"]) hiddenWidgets["filename_prefix"].value = widget.prefixInput.value;
         }
         widget.folderInput.addEventListener("input", persist);
         widget.prefixInput.addEventListener("input", persist);
