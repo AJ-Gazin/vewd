@@ -4,8 +4,7 @@ import shutil
 import base64
 import io
 import struct
-import random
-import string
+import hashlib
 from datetime import datetime
 import numpy as np
 import torch
@@ -403,7 +402,10 @@ class Vewd:
             try:
                 temp_dir = folder_paths.get_temp_directory()
                 Path(temp_dir).mkdir(parents=True, exist_ok=True)
-                token = ''.join(random.choices(string.ascii_lowercase, k=5))
+                # Names hash the pixels and the prompt: an unchanged rerun reuses the
+                # file (and the grid drops the repeat), while a new prompt with the
+                # same pixels still gets a file carrying its own metadata.
+                prompt_bytes = json.dumps(prompt, sort_keys=True).encode()
 
                 # Embed prompt + workflow into the PNG, same as ComfyUI's SaveImage.
                 # Without this the input-mode temp file has no graph, so a later save
@@ -423,14 +425,13 @@ class Vewd:
                             metadata.add_text(k, json.dumps(v))
 
                 ui_images = []
-                idx = 0
                 for tensor in wired_inputs:
                     for i in range(tensor.shape[0]):
                         arr = (tensor[i].cpu().numpy() * 255.0).clip(0, 255).astype(np.uint8)
-                        fname = f"vewd_input_{token}_{idx:03d}.png"
-                        Image.fromarray(arr).save(Path(temp_dir) / fname, pnginfo=metadata)
+                        fname = f"vewd_input_{hashlib.sha1(arr.tobytes() + prompt_bytes).hexdigest()[:16]}.png"
+                        if not (Path(temp_dir) / fname).exists():
+                            Image.fromarray(arr).save(Path(temp_dir) / fname, pnginfo=metadata)
                         ui_images.append({"filename": fname, "subfolder": "", "type": "temp"})
-                        idx += 1
                 # Emit under a private key (not "images") so ComfyUI doesn't draw its
                 # native under-node preview — the Vewd grid is the only consumer.
                 result["ui"] = {"vewd_images": ui_images}
