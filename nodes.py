@@ -781,18 +781,22 @@ async def get_waveform(request):
         if not filename:
             return web.json_response({"error": "Missing filename"}, status=400)
 
-        # Check cache first
         cache_dir = Path(folder_paths.get_output_directory()) / "vewd-cache"
         cache_name = Path(filename).stem + "_waveform.png"
         cache_path = cache_dir / cache_name
 
-        if cache_path.exists():
-            return web.Response(body=cache_path.read_bytes(), content_type="image/png")
-
-        # Local patch: contained lookup
+        # --- Local patch: rebuild the cache when the source is newer ---
+        # The cache is keyed by name, and temp/ reuses names after a restart, so a
+        # name-only hit would serve the waveform and audio of an older file. The cache
+        # alone is served once the source is gone.
         audio_path = resolve_media(filename, subfolder, source_type)
         if audio_path is None:
+            if cache_path.exists():
+                return web.Response(body=cache_path.read_bytes(), content_type="image/png")
             return web.json_response({"error": "File not found"}, status=404)
+        if cache_path.exists() and audio_path.stat().st_mtime <= cache_path.stat().st_mtime:
+            return web.Response(body=cache_path.read_bytes(), content_type="image/png")
+        # --- end local patch ---
 
         img = generate_waveform(audio_path, width=800, height=200)
         if img is None:
@@ -804,7 +808,7 @@ async def get_waveform(request):
 
         # Also cache the source audio file for playback after temp is cleared
         audio_cache_path = cache_dir / Path(filename).name
-        if not audio_cache_path.exists():
+        if audio_cache_path.resolve() != audio_path:
             try:
                 shutil.copy2(audio_path, audio_cache_path)
             except Exception as e:
