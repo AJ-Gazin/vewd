@@ -543,6 +543,29 @@ async def export_selects(request):
 
 
 # Save API route (saves to folder directly, not /selects)
+# --- Local patch: drop restored grid tiles whose file is gone ---
+# The grid is persisted in browser localStorage, but most entries point into temp/,
+# which ComfyUI wipes at startup. restoreState asks here which entries still resolve
+# (same temp -> output fallback as the grid's /view retry) and skips the rest.
+@PromptServer.instance.routes.post("/vewd/exists")
+async def media_exists(request):
+    data = await request.json()
+    dirs = {"temp": folder_paths.get_temp_directory(), "output": folder_paths.get_output_directory()}
+    mtimes = []
+    for item in data.get("items", []):
+        primary = item.get("type") if item.get("type") in dirs else "temp"
+        mtime = None
+        for dir_type in (primary, "output" if primary == "temp" else "temp"):
+            base = Path(dirs[dir_type]).resolve()
+            path = (base / item.get("subfolder", "") / item.get("filename", "")).resolve()
+            if path.is_relative_to(base) and path.is_file():
+                mtime = path.stat().st_mtime
+                break
+        mtimes.append(mtime)
+    return web.json_response({"mtimes": mtimes})
+# --- end local patch ---
+
+
 @PromptServer.instance.routes.post("/vewd/save")
 async def save_images(request):
     try:

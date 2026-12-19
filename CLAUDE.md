@@ -77,6 +77,10 @@ There is a single global grid widget (`globalVewdWidget`); multiple Vewd nodes s
   mode. Pair it with `capture=input` to show only that video. The item carries the file's `mtime`, and the grid's dedupe key
   (`vewdSeenKey`) includes it when present: ComfyUI wipes `temp/` at startup, so VHS
   reuses temp names, and a name-only key would hide the new file.
+- On page load `restoreState` asks `/vewd/exists` which persisted image/video entries
+  still resolve and drops the rest (and any whose recorded `mtime` no longer matches),
+  remapping `tagged` indices. Without it, entries pointing into the wiped `temp/` come
+  back as blank tiles.
 - Two Vewd nodes still feed the one global grid and share `vewd_state` in localStorage;
   per-node grids would need per-node routing in the listener and per-node persisted state.
 - Save naming: `/vewd/save` writes `prefix_NNN.ext` (seed kept in PNG metadata, not the

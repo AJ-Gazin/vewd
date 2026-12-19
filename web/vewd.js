@@ -1226,7 +1226,7 @@ function createVewdWidget(node) {
         }
     }
 
-    function restoreState() {
+    async function restoreState() {
         if (state.images.length > 0) return; // Already restored
         try {
             // Use stable key (not node ID — node.id is unreliable at creation time)
@@ -1260,6 +1260,42 @@ function createVewdWidget(node) {
             if (!raw) return;
             const data = JSON.parse(raw);
             if (!data?.images?.length) return;
+
+            // Local patch: drop restored tiles whose file is gone. Most entries point
+            // into temp/, which ComfyUI wipes at startup, and would otherwise restore
+            // as blank, unplayable tiles. An entry that recorded an mtime is also
+            // dropped when its name now belongs to a different file.
+            const checkable = data.images.map((saved, i) => [saved, i]).filter(([saved]) => saved.type === "image" || saved.type === "video");
+            let pruned = false;
+            if (checkable.length) {
+                try {
+                    const resp = await api.fetchApi("/vewd/exists", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ items: checkable.map(([saved]) => ({ filename: saved.filename, subfolder: saved.sourceInfo?.subfolder || "", type: saved.sourceInfo?.type || "temp" })) })
+                    });
+                    const { mtimes } = await resp.json();
+                    const gone = new Set();
+                    checkable.forEach(([saved, i], k) => {
+                        const want = saved.sourceInfo?.mtime;
+                        if (mtimes[k] == null || (want != null && mtimes[k] !== want)) gone.add(i);
+                    });
+                    if (gone.size) {
+                        const newIndex = new Map();
+                        data.images = data.images.filter((saved, i) => {
+                            if (gone.has(i)) return false;
+                            newIndex.set(i, newIndex.size);
+                            return true;
+                        });
+                        data.tagged = (data.tagged || []).filter(i => newIndex.has(i)).map(i => newIndex.get(i));
+                        data.seen = data.images.map(saved => vewdSeenKey(saved.filename, saved.sourceInfo));
+                        pruned = true;
+                        console.log(`[Vewd] Dropped ${gone.size} restored items whose files are gone`);
+                    }
+                } catch (e) {
+                    console.warn("[Vewd] Could not check restored items:", e);
+                }
+            }
 
             data.images.forEach(saved => {
                 const item = document.createElement("div");
@@ -1368,6 +1404,7 @@ function createVewdWidget(node) {
             }
 
             update();
+            if (pruned) persistState();
             console.log(`[Vewd] Restored ${state.images.length} images, ${state.tagged.size} tagged`);
         } catch (e) {
             console.warn("[Vewd] Failed to restore state:", e);
