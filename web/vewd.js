@@ -12,11 +12,16 @@ function isLocalHost(host) {
 }
 const isCloud = !isLocalHost(window.location.hostname);
 
-// Load model-viewer web component for 3D preview
-const mvScript = document.createElement("script");
-mvScript.type = "module";
-mvScript.src = "https://ajax.googleapis.com/ajax/libs/model-viewer/4.0.0/model-viewer.min.js";
-document.head.appendChild(mvScript);
+// Local patch: load the model-viewer web component from its CDN only when a 3D
+// preview first needs it, so pages without one make no request.
+function ensureModelViewer() {
+    if (customElements.get("model-viewer") || document.getElementById("vewd-model-viewer")) return;
+    const mvScript = document.createElement("script");
+    mvScript.id = "vewd-model-viewer";
+    mvScript.type = "module";
+    mvScript.src = "https://ajax.googleapis.com/ajax/libs/model-viewer/4.0.0/model-viewer.min.js";
+    document.head.appendChild(mvScript);
+}
 
 // Styles
 const style = document.createElement("style");
@@ -706,6 +711,7 @@ function createVewdWidget(node) {
                     }
                 }, 0);
             } else if (media.type === "model") {
+                ensureModelViewer();
                 content = `<model-viewer src="${media.src}" camera-controls auto-rotate shadow-intensity="1" style="background-color:#444;width:100%;height:100%"></model-viewer>`;
             } else if (media.type === "splat") {
                 content = `<iframe class="splat-viewer" src="/extensions/vewd/splat-viewer.html"></iframe>`;
