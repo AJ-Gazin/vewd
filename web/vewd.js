@@ -3,8 +3,14 @@ import { api } from "../../scripts/api.js";
 
 console.log("[Vewd] Extension loaded");
 
-// Cloud detection — cloud hosts won't be localhost/127.0.0.1
-const isCloud = !["127.0.0.1", "localhost"].includes(window.location.hostname);
+// Local patch: cloud detection. Save, export and the output stores need the server's
+// disk, which a LAN host (private address, .local/.lan name, single-label name) has
+// too; only other hosts count as cloud.
+function isLocalHost(host) {
+    return /^(localhost|\[?::1\]?|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|169\.254\.\d+\.\d+)$/.test(host)
+        || /\.(localhost|local|lan)$/.test(host) || !host.includes(".");
+}
+const isCloud = !isLocalHost(window.location.hostname);
 
 // Load model-viewer web component for 3D preview
 const mvScript = document.createElement("script");
