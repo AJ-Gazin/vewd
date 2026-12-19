@@ -3,7 +3,6 @@ import re
 import shutil
 import base64
 import io
-import struct
 import hashlib
 import subprocess
 from datetime import datetime
@@ -713,6 +712,19 @@ WAVEFORM_COLORS = [
 ]
 
 
+# --- Local patch: waveform colour matches the client's ---
+# The same 32-bit string hash as hashString in vewd.js, so a cached waveform keeps
+# the colour the grid drew. Python's hash() of a str changes on every restart.
+def waveform_color(name):
+    h = 0
+    for c in name:
+        h = (h * 31 + ord(c)) & 0xFFFFFFFF
+    if h >= 1 << 31:
+        h -= 1 << 32
+    return WAVEFORM_COLORS[abs(h) % len(WAVEFORM_COLORS)]
+# --- end local patch ---
+
+
 def generate_waveform(audio_path, width=256, height=256):
     """Generate a waveform thumbnail image from an audio file.
     Uses ffmpeg to decode to raw PCM, then draws the waveform.
@@ -729,8 +741,7 @@ def generate_waveform(audio_path, width=256, height=256):
         if len(raw) < 4:
             return None
         # Parse PCM samples
-        n_samples = len(raw) // 2
-        samples = np.array(struct.unpack(f"<{n_samples}h", raw[:n_samples * 2]), dtype=np.float32)
+        samples = np.frombuffer(raw[:len(raw) // 2 * 2], dtype="<i2").astype(np.float32)
         # Normalize
         peak = np.max(np.abs(samples)) or 1.0
         samples = samples / peak
@@ -740,8 +751,7 @@ def generate_waveform(audio_path, width=256, height=256):
         trimmed = samples[:bins * bin_size].reshape(bins, bin_size)
         maxes = np.max(trimmed, axis=1)
         mins = np.min(trimmed, axis=1)
-        # Pick color based on filename hash
-        color = WAVEFORM_COLORS[hash(audio_path.name) % len(WAVEFORM_COLORS)]
+        color = waveform_color(audio_path.name)
         # Draw
         img = Image.new("RGB", (width, height), (17, 17, 17))
         draw = ImageDraw.Draw(img)
