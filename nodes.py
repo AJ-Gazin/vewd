@@ -12,6 +12,7 @@ import torch
 from pathlib import Path
 from PIL import Image, ImageDraw, PngImagePlugin
 import folder_paths
+import comfy.utils
 from aiohttp import web
 from server import PromptServer
 
@@ -246,6 +247,16 @@ class Vewd:
         if wired_inputs:
             img_tensor = wired_inputs[0]
 
+        # --- Local patch: load the selection only when the output is connected ---
+        # Every queue syncs the grid selection to the stores below, so an unconnected
+        # output would still decode a selected video into RAM on each run. Muted and
+        # bypassed consumers are already absent from the API prompt.
+        output_used = any(isinstance(v, list) and len(v) == 2 and str(v[0]) == str(unique_id) and v[1] == 0
+                          for n in (prompt or {}).values() for v in n.get("inputs", {}).values())
+        if img_tensor is None and not output_used:
+            img_tensor = torch.zeros(1, 64, 64, 3)
+        # --- end local patch ---
+
         # Parse selected_media widget (cloud-compatible passthrough)
         # Supports array of items (multi-select → batch tensor) or single object (legacy)
         if img_tensor is None and selected_media:
@@ -304,7 +315,6 @@ class Vewd:
         if img_tensor is None and node_key and node_key in _batch_store:
             batch_items = _batch_store[node_key]
             loaded_tensors = []
-            target_size = None
             for item in batch_items:
                 media_type = item.get("media_type", "")
                 filename = item.get("filename", "")
@@ -320,14 +330,14 @@ class Vewd:
                     loaded_tensors.append(frames)
                 elif media_type == "image" or file_path.suffix.lower() in ('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif'):
                     img = Image.open(file_path).convert("RGB")
-                    if target_size is None:
-                        target_size = img.size
-                    elif img.size != target_size:
-                        img = img.resize(target_size, Image.LANCZOS)
                     img_array = np.array(img).astype(np.float32) / 255.0
                     loaded_tensors.append(torch.from_numpy(img_array).unsqueeze(0))
             if loaded_tensors:
-                img_tensor = torch.cat(loaded_tensors, dim=0)
+                # Local patch: a batch needs one size; fit every item (image or video) to the first
+                height, width = loaded_tensors[0].shape[1:3]
+                img_tensor = torch.cat([t if t.shape[1:3] == (height, width) else
+                                        comfy.utils.common_upscale(t.movedim(-1, 1), width, height, "bilinear", "disabled").movedim(1, -1)
+                                        for t in loaded_tensors], dim=0)
                 print(f"[Vewd] Batch: {img_tensor.shape[0]} frames ({img_tensor.shape[2]}x{img_tensor.shape[1]})")
             # Clear batch after use so single-select works next time
             del _batch_store[node_key]
