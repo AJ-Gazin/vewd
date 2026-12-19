@@ -206,7 +206,7 @@ class Vewd:
                 "input_3": ("IMAGE",),
                 "input_4": ("IMAGE",),
                 # --- end local patch ---
-                "folder": ("STRING", {"default": "C:/AI/comfy/ComfyUI/output/vewd"}),
+                "folder": ("STRING", {"default": ""}),  # Local patch: empty saves to output/vewd
                 "filename_prefix": ("STRING", {"default": "vewd"}),
                 "max_frames": ("INT", {"default": 0, "min": 0, "max": 9999, "step": 1, "tooltip": "Max video frames to extract (0 = all)"}),
                 # --- Local patch: capture mode (not in upstream) ---
@@ -347,7 +347,7 @@ class Vewd:
         return result
 
 
-# --- Local patch: numbered names and kept extensions for save/export ---
+# --- Local patch: save and export ---
 # Continue numbering from the highest existing {pfx}_NNN{ext} in `directory`, so a
 # later save or export never overwrites an earlier one. `counters` spans one request.
 def next_number(directory, pfx, ext, counters):
@@ -362,63 +362,56 @@ def next_number(directory, pfx, ext, counters):
 def save_ext_for(filename):
     ext = Path(filename).suffix.lower()
     return ".mp3" if ext in AUDIO_CONVERT_TO_MP3 else (ext or ".png")
-# --- end local patch ---
 
 
-# Export API route
-@PromptServer.instance.routes.post("/vewd/export")
-async def export_selects(request):
+# Save writes {prefix}_NNN into the folder (the seed stays in PNG metadata). Export, which
+# auto-export calls for hearted items, writes into its selects/ subfolder as
+# {prefix}_{seed}_NNN, or {prefix}_{source stem} without a seed. An empty folder means
+# output/vewd.
+async def copy_selection(request, export):
     try:
         data = await request.json()
-        folder = resolve_folder_tokens(data.get("folder", "").strip('"'))
-        prefix = data.get("prefix", "select")
+        folder = resolve_folder_tokens(data.get("folder", "").strip('"')) or str(Path(folder_paths.get_output_directory()) / "vewd")
+        prefix = data.get("prefix", "vewd")
         images = data.get("images", [])
+        if not images:
+            return web.json_response({"success": False, "error": "No images"})
 
-        if not folder or not images:
-            return web.json_response({"success": False, "error": "Missing folder or images"})
-
-        # Create selects subfolder
-        selects_dir = Path(folder) / "selects"
-        selects_dir.mkdir(parents=True, exist_ok=True)
-
+        dest = Path(folder) / "selects" if export else Path(folder)
+        dest.mkdir(parents=True, exist_ok=True)
         count = 0
         skipped = []
         counters = {}
-
-        for img_info in images:
-            # Support both old format (string) and new format (object with source info)
-            if isinstance(img_info, str):
-                filename = img_info
-                subfolder = ""
-                source_type = "temp"
-                seed = None
-            else:
-                filename = img_info.get("filename", "")
-                subfolder = img_info.get("subfolder", "")
-                source_type = img_info.get("type", "temp")
-                seed = img_info.get("seed")
-
-            # Local patch: contained lookup; the fallback is a file already saved to `folder`
-            src_path = resolve_media(filename, subfolder, source_type) or Path(folder) / Path(filename).name
-
-            if src_path.is_file():
-                # Local patch: keep the extension; seeded names continue {prefix}_{seed}_NNN
-                save_ext = save_ext_for(filename)
-                if seed:
-                    new_name = f"{prefix}_{seed}_{next_number(selects_dir, f'{prefix}_{seed}', save_ext, counters):03d}{save_ext}"
-                else:
-                    orig_stem = Path(filename).stem
-                    new_name = f"{prefix}_{orig_stem}{save_ext}"
-                dst_path = selects_dir / new_name
-                copy_with_metadata(src_path, dst_path, seed)
-                count += 1
-            else:
+        for item in images:
+            filename = item.get("filename", "")
+            seed = item.get("seed")
+            src_path = resolve_media(filename, item.get("subfolder", ""), item.get("type", "temp"))
+            if src_path is None:
                 skipped.append(filename)
-
-        return web.json_response({"success": True, "count": count, "skipped": skipped, "folder": str(selects_dir)})
-
+                continue
+            ext = save_ext_for(filename)
+            if not export:
+                name = f"{prefix}_{next_number(dest, prefix, ext, counters):03d}{ext}"
+            elif seed:
+                name = f"{prefix}_{seed}_{next_number(dest, f'{prefix}_{seed}', ext, counters):03d}{ext}"
+            else:
+                name = f"{prefix}_{Path(filename).stem}{ext}"
+            copy_with_metadata(src_path, dest / name, seed)
+            count += 1
+        return web.json_response({"success": True, "count": count, "skipped": skipped, "folder": str(dest)})
     except Exception as e:
         return web.json_response({"success": False, "error": str(e)})
+
+
+@PromptServer.instance.routes.post("/vewd/save")
+async def save_images(request):
+    return await copy_selection(request, export=False)
+
+
+@PromptServer.instance.routes.post("/vewd/export")
+async def export_selects(request):
+    return await copy_selection(request, export=True)
+# --- end local patch ---
 
 
 # --- Local patch: drop restored grid tiles whose file is gone ---
@@ -431,56 +424,6 @@ async def media_exists(request):
     paths = [resolve_media(item.get("filename", ""), item.get("subfolder", ""), item.get("type", "temp")) for item in data.get("items", [])]
     return web.json_response({"mtimes": [p.stat().st_mtime if p else None for p in paths]})
 # --- end local patch ---
-
-
-# Save API route (saves to folder directly, not /selects)
-@PromptServer.instance.routes.post("/vewd/save")
-async def save_images(request):
-    try:
-        data = await request.json()
-        folder = resolve_folder_tokens(data.get("folder", "").strip('"'))
-        prefix = data.get("prefix", "vewd")
-        images = data.get("images", [])
-
-        if not folder or not images:
-            return web.json_response({"success": False, "error": "Missing folder or images"})
-
-        save_dir = Path(folder)
-        save_dir.mkdir(parents=True, exist_ok=True)
-
-        count = 0
-        skipped = []
-        # Local patch: name saved files prefix_NNN; the seed stays in PNG metadata
-        counters = {}
-
-        for img_info in images:
-            if isinstance(img_info, str):
-                filename = img_info
-                subfolder = ""
-                source_type = "temp"
-                seed = None
-            else:
-                filename = img_info.get("filename", "")
-                subfolder = img_info.get("subfolder", "")
-                source_type = img_info.get("type", "temp")
-                seed = img_info.get("seed")
-
-            # Local patch: contained lookup; the fallback is a file already saved to `folder`
-            src_path = resolve_media(filename, subfolder, source_type) or Path(folder) / Path(filename).name
-
-            if src_path.is_file():
-                save_ext = save_ext_for(filename)
-                new_name = f"{prefix}_{next_number(save_dir, prefix, save_ext, counters):03d}{save_ext}"
-                dst_path = save_dir / new_name
-                copy_with_metadata(src_path, dst_path, seed)
-                count += 1
-            else:
-                skipped.append(filename)
-
-        return web.json_response({"success": True, "count": count, "skipped": skipped, "folder": str(save_dir)})
-
-    except Exception as e:
-        return web.json_response({"success": False, "error": str(e)})
 
 
 # Screenshot upload endpoint — stores base64 PNG for IMAGE output

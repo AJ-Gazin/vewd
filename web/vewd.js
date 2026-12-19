@@ -459,7 +459,7 @@ function createVewdWidget(node) {
     el.tabIndex = 0;
     el.innerHTML = `
         <div class="vewd-header">
-            <label>folder</label><input class="folder-input" type="text" spellcheck="false">
+            <label>folder</label><input class="folder-input" type="text" spellcheck="false" placeholder="output/vewd">
             <label>prefix</label><input class="prefix-input" type="text" spellcheck="false">
             <span class="filename-display"></span>
         </div>
