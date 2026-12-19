@@ -20,9 +20,14 @@ There are **two independent mechanisms**, and confusing them causes most bugs:
    populate the grid (except by emitting a private `ui` key the frontend reads).
 2. **Frontend (`web/vewd.js`)** owns the grid. It listens to the global ComfyUI
    `executed` event and adds *any* node's image outputs to the grid. **Saving/exporting
-   is also frontend-driven**: the `save`/`export` buttons POST to `/vewd/save` and
-   `/vewd/export` using the DOM field values (`folderInput.value`, `prefixInput.value`) —
-   the Python `folder`/`filename_prefix` params are only defaults that seed those fields.
+   is also frontend-driven**: the save button (`s`) POSTs the selection to `/vewd/save`,
+   and auto-export POSTs newly hearted items to `/vewd/export`, using the DOM field values
+   (`folderInput.value`, `prefixInput.value`) — the Python `folder`/`filename_prefix`
+   params are only defaults that seed those fields. There is no manual export button.
+
+With nothing wired into `input`, the passthrough is the grid selection: the frontend
+syncs it to the server's stores on every `/prompt` POST, and `process()` loads it only
+when the prompt graph links Vewd's output to a consumer. An unconnected Vewd loads nothing.
 
 So: to change *what shows in the grid* → frontend listener. To change *how files are
 named/written* → the HTTP route handlers in `nodes.py`. To change *the passthrough
@@ -68,15 +73,18 @@ There is a single global grid widget (`globalVewdWidget`); multiple Vewd nodes s
 
 ## Features that exercise the above (see git log + `Local patch` blocks for detail)
 - `capture` combo: `auto` (scrape whole workflow) vs `input` (only this node's wired
-  tensors). Input mode emits `vewd_images`; the listener guard drops other nodes.
+  tensors). Input mode emits `vewd_images`; the listener guard drops other nodes. Its
+  temp PNGs are named by a hash of the pixels and the prompt, so an unchanged rerun
+  reuses the file and the grid's dedupe drops the repeat.
 - Multi-input accumulate sockets `input`/`input_2..4`; passthrough output = first connected.
 - Wire-driven `prefix` socket → `vewd_prefix` ui round-trip → fills the prefix field;
   the field is disabled while the socket is wired.
 - `video` socket (`VHS_FILENAMES`, e.g. VHS Video Combine's `Filenames`) → `vewd_videos`
   ui key → one tile (mp4/webm/mov/mkv as video, gif/webp as image), in either capture
-  mode. Pair it with `capture=input` to show only that video. The item carries the file's `mtime`, and the grid's dedupe key
-  (`vewdSeenKey`) includes it when present: ComfyUI wipes `temp/` at startup, so VHS
-  reuses temp names, and a name-only key would hide the new file.
+  mode. Pair it with `capture=input` to show only that video. The item carries the
+  file's `mtime`, and the grid's dedupe key (`vewdSeenKey`) includes it when present:
+  ComfyUI wipes `temp/` at startup, so VHS reuses temp names, and a name-only key would
+  hide the new file.
 - On page load `restoreState` asks `/vewd/exists` which persisted image/video entries
   still resolve and drops the rest (and any whose recorded `mtime` no longer matches),
   remapping `tagged` indices. Without it, entries pointing into the wiped `temp/` come
@@ -84,7 +92,14 @@ There is a single global grid widget (`globalVewdWidget`); multiple Vewd nodes s
 - Two Vewd nodes still feed the one global grid and share `vewd_state` in localStorage;
   per-node grids would need per-node routing in the listener and per-node persisted state.
 - Save naming: `/vewd/save` writes `prefix_NNN.ext` (seed kept in PNG metadata, not the
-  name). `/vewd/export` (heart/tag → `/selects`) still uses `prefix_seed_NNN` — intentional.
+  name). `/vewd/export` (heart → `selects/`) writes `prefix_seed_NNN.ext`, or
+  `prefix_<source stem>.ext` without a seed. Numbered names continue from the files
+  already in the folder. Save and export keep the source extension (wav/flac/ogg/aac become mp3) and return
+  `skipped` for sources they can't find, which the save toast reports.
+- Auto-export remembers what it sent (`state.exported`, persisted in `vewd_state`) and
+  exports only hearts it hasn't sent yet.
+- Every client-supplied filename/subfolder/type is resolved by `resolve_media` in
+  `nodes.py`, which keeps the lookup inside ComfyUI's temp/output/input folders.
 
 ## Verifying changes
 No automated tests for the node UI. After editing, restart ComfyUI and run a workflow;
