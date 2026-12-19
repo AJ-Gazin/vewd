@@ -185,6 +185,12 @@ class Vewd:
                 # field at run time so saved files use it.
                 "prefix": ("STRING", {"forceInput": True}),
                 # --- end local patch ---
+                # --- Local patch: video pass-in (not in upstream) ---
+                # Socket for VHS Video Combine's `Filenames` output. The finished video
+                # becomes one grid tile, whatever `capture` is set to. Appended after
+                # `prefix` for the same positional-widget reason.
+                "video": ("VHS_FILENAMES", {"tooltip": "Takes a file list, not frames: wire VHS Video Combine's Filenames output here. Its final video (mp4/webm/mov/mkv) or animation (gif/webp) is added to the grid as one tile, in either capture mode."}),
+                # --- end local patch ---
             },
             "hidden": {
                 "prompt": "PROMPT",
@@ -209,7 +215,7 @@ class Vewd:
     def IS_CHANGED(cls, **kwargs):
         return float("NaN")
 
-    def process(self, input=None, input_2=None, input_3=None, input_4=None, folder="", filename_prefix="vewd", prefix=None, max_frames=0, capture="auto", selected_media="", prompt=None, extra_pnginfo=None, unique_id=None):
+    def process(self, input=None, input_2=None, input_3=None, input_4=None, folder="", filename_prefix="vewd", prefix=None, max_frames=0, capture="auto", selected_media="", video=None, prompt=None, extra_pnginfo=None, unique_id=None):
         folder = folder.strip('"')
         result = {"ui": {"vewd_images": []}}
         img_tensor = None
@@ -434,6 +440,32 @@ class Vewd:
         # a bare string into list(str) — i.e. one element per character ("o","n",...).
         if prefix is not None and str(prefix).strip():
             result.setdefault("ui", {})["vewd_prefix"] = [str(prefix).strip()]
+        # --- end local patch ---
+
+        # --- Local patch: video pass-in ---
+        # VHS_FILENAMES is (save_output, [paths]); the last animation path is the final
+        # file (the audio-muxed one when audio is present). The grid fetches it via
+        # /view, so it is described relative to the output or temp directory. mtime
+        # lets the grid tell a new file apart from an older one with the same name
+        # (temp/ is wiped at startup, so VHS reuses names).
+        if video is not None:
+            paths = [Path(p) for p in video[1] if Path(p).suffix.lower() in (".mp4", ".webm", ".mov", ".mkv", ".gif", ".webp")]
+            if paths:
+                path = paths[-1].resolve()
+                item = None
+                for dir_type, base in (("output", folder_paths.get_output_directory()), ("temp", folder_paths.get_temp_directory())):
+                    try:
+                        rel = path.relative_to(Path(base).resolve())
+                    except ValueError:
+                        continue
+                    subfolder = rel.parent.as_posix()
+                    item = {"filename": path.name, "subfolder": "" if subfolder == "." else subfolder,
+                            "type": dir_type, "mtime": path.stat().st_mtime}
+                    break
+                if item:
+                    result.setdefault("ui", {})["vewd_videos"] = [item]
+                else:
+                    print(f"[Vewd] video input is outside the output and temp folders, not shown: {path.name}")
         # --- end local patch ---
 
         result["result"] = (img_tensor,)

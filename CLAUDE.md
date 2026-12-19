@@ -72,6 +72,13 @@ There is a single global grid widget (`globalVewdWidget`); multiple Vewd nodes s
 - Multi-input accumulate sockets `input`/`input_2..4`; passthrough output = first connected.
 - Wire-driven `prefix` socket → `vewd_prefix` ui round-trip → fills the prefix field;
   the field is disabled while the socket is wired.
+- `video` socket (`VHS_FILENAMES`, e.g. VHS Video Combine's `Filenames`) → `vewd_videos`
+  ui key → one tile (mp4/webm/mov/mkv as video, gif/webp as image), in either capture
+  mode. Pair it with `capture=input` to show only that video. The item carries the file's `mtime`, and the grid's dedupe key
+  (`vewdSeenKey`) includes it when present: ComfyUI wipes `temp/` at startup, so VHS
+  reuses temp names, and a name-only key would hide the new file.
+- Two Vewd nodes still feed the one global grid and share `vewd_state` in localStorage;
+  per-node grids would need per-node routing in the listener and per-node persisted state.
 - Save naming: `/vewd/save` writes `prefix_NNN.ext` (seed kept in PNG metadata, not the
   name). `/vewd/export` (heart/tag → `/selects`) still uses `prefix_seed_NNN` — intentional.
 

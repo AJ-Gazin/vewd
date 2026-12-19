@@ -418,6 +418,14 @@ async function generateWaveformClient(audioUrl, filename, width = 800, height = 
     return canvas.toDataURL("image/png");
 }
 
+// Local patch: video pass-in — dedupe key for the grid. Items that carry an mtime
+// (the video socket) key on it too, so a new file that reuses an old name is not
+// mistaken for the old one.
+function vewdSeenKey(filename, info) {
+    const base = `${filename}_${info?.subfolder || ""}`;
+    return info?.mtime != null ? `${base}_${info.mtime}` : base;
+}
+
 // Widget factory
 function createVewdWidget(node) {
     // Use getter — node.id may not be final at creation time
@@ -902,8 +910,7 @@ function createVewdWidget(node) {
         const toDelete = [...state.selected].sort((a, b) => b - a);
         toDelete.forEach(i => {
             const img = state.images[i];
-            const seenKey = `${img.filename}_${img.sourceInfo?.subfolder || ""}`;
-            seenImages.delete(seenKey);
+            seenImages.delete(vewdSeenKey(img.filename, img.sourceInfo));
             img.el.remove();
             state.images.splice(i, 1);
             state.tagged.delete(i);
@@ -1211,10 +1218,7 @@ function createVewdWidget(node) {
                     thumbnail: img.thumbnail || null
                 })),
                 tagged: [...state.tagged],
-                seen: state.images.map(img => {
-                    const subfolder = img.sourceInfo?.subfolder || "";
-                    return `${img.filename}_${subfolder}`;
-                })
+                seen: state.images.map(img => vewdSeenKey(img.filename, img.sourceInfo))
             };
             localStorage.setItem("vewd_state", JSON.stringify(data));
         } catch (e) {
@@ -1675,7 +1679,7 @@ app.registerExtension({
                 // Local patch: files in the input folder are a loader's preview of its
                 // source (core Load Video emits one), never something a run produced.
                 if (item.type === "input") return;
-                const key = `${item.filename}_${item.subfolder || ""}`;
+                const key = vewdSeenKey(item.filename, item);
                 if (globalVewdWidget.seenImages.has(key)) return;
                 globalVewdWidget.seenImages.add(key);
                 const mediaType = detectType(item.filename) !== "image" ? detectType(item.filename) : fallbackType;
@@ -1689,6 +1693,7 @@ app.registerExtension({
                     console.warn("[Vewd] Thumbnail lookup failed:", e);
                 }
                 const sourceInfo = { subfolder: item.subfolder || "", type: item.type || "temp", seed: lastSeed };
+                if (item.mtime != null) sourceInfo.mtime = item.mtime;
                 if (extraData) Object.assign(sourceInfo, extraData);
                 globalVewdWidget.addMedia(src, item.filename, mediaType, sourceInfo, thumbnail);
             }
@@ -1701,6 +1706,12 @@ app.registerExtension({
             // Local patch: Vewd's own input-mode previews (private key, no native preview)
             if (output?.vewd_images) {
                 output.vewd_images.forEach(img => addOutput(img, "image"));
+            }
+
+            // Local patch: video pass-in — the file wired into the `video` socket
+            if (output?.vewd_videos) {
+                // video containers are detected by extension; gif/webp stay images so they loop
+                output.vewd_videos.forEach(vid => addOutput(vid, "image"));
             }
 
             // Local patch: wire-driven prefix — upstream STRING sets the save prefix field
@@ -1809,7 +1820,7 @@ app.registerExtension({
             }
 
             // Debug: log unknown output types to console
-            const knownKeys = new Set(["images", "gifs", "videos", "video", "audio", "audios", "audio_file", "audio_codes", "text", "mesh", "model_file", "GLB", "OBJ", "3d", "result", "vewd_images", "vewd_prefix", "ply_file", "filename", "file_size_mb", "extrinsics", "intrinsics"]);
+            const knownKeys = new Set(["images", "gifs", "videos", "video", "audio", "audios", "audio_file", "audio_codes", "text", "mesh", "model_file", "GLB", "OBJ", "3d", "result", "vewd_images", "vewd_prefix", "vewd_videos", "ply_file", "filename", "file_size_mb", "extrinsics", "intrinsics"]);
             Object.keys(output || {}).forEach(key => {
                 if (!knownKeys.has(key)) {
                     console.log("[Vewd] Unknown output key:", key, output[key]);
