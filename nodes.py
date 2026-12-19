@@ -76,6 +76,23 @@ _image_store = {}
 _batch_store = {}
 
 
+# --- Local patch: contained media lookup ---
+# Grid items carry client-supplied filename/subfolder/type. Resolve them only inside
+# ComfyUI's temp/output/input folders. A temp item may since have been saved to output
+# (and the reverse), so the other of the two is tried as well, like the grid's /view retry.
+def resolve_media(filename, subfolder="", source_type="temp"):
+    dirs = {"temp": folder_paths.get_temp_directory(), "output": folder_paths.get_output_directory(), "input": folder_paths.get_input_directory()}
+    primary = source_type if source_type in dirs else "temp"
+    order = [primary] + ([] if primary == "input" else ["output" if primary == "temp" else "temp"])
+    for dir_type in order:
+        base = Path(dirs[dir_type]).resolve()
+        path = (base / (subfolder or "") / Path(filename or "").name).resolve()
+        if path.is_relative_to(base) and path.is_file():
+            return path
+    return None
+# --- end local patch ---
+
+
 def extract_video_frames(video_path, max_frames=0):
     """Read all frames from a video file and return as (N, H, W, 3) float32 tensor."""
     cap = cv2.VideoCapture(str(video_path))
@@ -286,24 +303,17 @@ class Vewd:
         # Batch store — multiple selected items via HTTP endpoint
         if img_tensor is None and node_key and node_key in _batch_store:
             batch_items = _batch_store[node_key]
-            type_dirs = {
-                "temp": folder_paths.get_temp_directory(),
-                "output": folder_paths.get_output_directory(),
-                "input": folder_paths.get_input_directory(),
-            }
             loaded_tensors = []
             target_size = None
             for item in batch_items:
                 media_type = item.get("media_type", "")
                 filename = item.get("filename", "")
-                subfolder = item.get("subfolder", "")
-                source_type = item.get("type", "temp")
                 if not filename:
                     continue
-                base_dir = type_dirs.get(source_type, folder_paths.get_temp_directory())
-                file_path = Path(base_dir) / subfolder / filename if subfolder else Path(base_dir) / filename
-                if not file_path.exists():
-                    print(f"[Vewd] Batch: file not found: {file_path}")
+                # Local patch: contained lookup
+                file_path = resolve_media(filename, item.get("subfolder", ""), item.get("type", "temp"))
+                if file_path is None:
+                    print(f"[Vewd] Batch: file not found: {filename}")
                     continue
                 if media_type == "video" and HAS_CV2:
                     frames = extract_video_frames(file_path, max_frames)
@@ -325,45 +335,28 @@ class Vewd:
         if img_tensor is None and node_key and node_key in _video_store and HAS_CV2:
             video_info = _video_store[node_key]
             try:
-                # Resolve video file path
-                type_dirs = {
-                    "temp": folder_paths.get_temp_directory(),
-                    "output": folder_paths.get_output_directory(),
-                    "input": folder_paths.get_input_directory(),
-                }
-                base_dir = type_dirs.get(video_info.get("type", "temp"), folder_paths.get_temp_directory())
-                subfolder = video_info.get("subfolder", "")
-                filename = video_info["filename"]
-                video_path = Path(base_dir) / subfolder / filename if subfolder else Path(base_dir) / filename
-
-                if video_path.exists():
+                # Local patch: contained lookup
+                video_path = resolve_media(video_info["filename"], video_info.get("subfolder", ""), video_info.get("type", "temp"))
+                if video_path is not None:
                     img_tensor = extract_video_frames(video_path, max_frames)
                     print(f"[Vewd] Extracted {img_tensor.shape[0]} frames from {video_path.name}")
                 else:
-                    print(f"[Vewd] Video file not found: {video_path}")
+                    print(f"[Vewd] Video file not found: {video_info['filename']}")
             except Exception as e:
                 print(f"[Vewd] Video extraction failed: {e}")
 
         if img_tensor is None and node_key and node_key in _image_store:
             image_info = _image_store[node_key]
             try:
-                type_dirs = {
-                    "temp": folder_paths.get_temp_directory(),
-                    "output": folder_paths.get_output_directory(),
-                    "input": folder_paths.get_input_directory(),
-                }
-                base_dir = type_dirs.get(image_info.get("type", "temp"), folder_paths.get_temp_directory())
-                subfolder = image_info.get("subfolder", "")
-                filename = image_info["filename"]
-                img_path = Path(base_dir) / subfolder / filename if subfolder else Path(base_dir) / filename
-
-                if img_path.exists():
+                # Local patch: contained lookup
+                img_path = resolve_media(image_info["filename"], image_info.get("subfolder", ""), image_info.get("type", "temp"))
+                if img_path is not None:
                     img = Image.open(img_path).convert("RGB")
                     img_array = np.array(img).astype(np.float32) / 255.0
                     img_tensor = torch.from_numpy(img_array).unsqueeze(0)
                     print(f"[Vewd] Loaded image from disk: {img_path.name} ({img.size[0]}x{img.size[1]})")
                 else:
-                    print(f"[Vewd] Image file not found: {img_path}")
+                    print(f"[Vewd] Image file not found: {image_info['filename']}")
             except Exception as e:
                 print(f"[Vewd] Image load failed: {e}")
 
@@ -488,9 +481,6 @@ async def export_selects(request):
         selects_dir = Path(folder) / "selects"
         selects_dir.mkdir(parents=True, exist_ok=True)
 
-        temp_dir = folder_paths.get_temp_directory()
-        output_dir = folder_paths.get_output_directory()
-        input_dir = folder_paths.get_input_directory()
         count = 0
         debug = []
 
@@ -506,16 +496,11 @@ async def export_selects(request):
                 source_type = img_info.get("type", "temp")
                 seed = img_info.get("seed")
 
-            # Resolve source path based on type
-            type_dirs = {"temp": temp_dir, "output": output_dir, "input": input_dir}
-            base_dir = type_dirs.get(source_type, temp_dir)
-            src_path = Path(base_dir) / subfolder / filename if subfolder else Path(base_dir) / filename
-            tried = [str(src_path)]
-            if not src_path.exists():
-                src_path = Path(folder) / filename
-                tried.append(str(src_path))
+            # Local patch: contained lookup; the fallback is a file already saved to `folder`
+            src_path = resolve_media(filename, subfolder, source_type) or Path(folder) / Path(filename).name
+            tried = [filename]
 
-            if src_path.exists():
+            if src_path.is_file():
                 orig_ext = Path(filename).suffix.lower()
                 if orig_ext in BINARY_EXTS:
                     save_ext = orig_ext
@@ -542,30 +527,19 @@ async def export_selects(request):
         return web.json_response({"success": False, "error": str(e)})
 
 
-# Save API route (saves to folder directly, not /selects)
 # --- Local patch: drop restored grid tiles whose file is gone ---
 # The grid is persisted in browser localStorage, but most entries point into temp/,
 # which ComfyUI wipes at startup. restoreState asks here which entries still resolve
-# (same temp -> output fallback as the grid's /view retry) and skips the rest.
+# and skips the rest.
 @PromptServer.instance.routes.post("/vewd/exists")
 async def media_exists(request):
     data = await request.json()
-    dirs = {"temp": folder_paths.get_temp_directory(), "output": folder_paths.get_output_directory()}
-    mtimes = []
-    for item in data.get("items", []):
-        primary = item.get("type") if item.get("type") in dirs else "temp"
-        mtime = None
-        for dir_type in (primary, "output" if primary == "temp" else "temp"):
-            base = Path(dirs[dir_type]).resolve()
-            path = (base / item.get("subfolder", "") / item.get("filename", "")).resolve()
-            if path.is_relative_to(base) and path.is_file():
-                mtime = path.stat().st_mtime
-                break
-        mtimes.append(mtime)
-    return web.json_response({"mtimes": mtimes})
+    paths = [resolve_media(item.get("filename", ""), item.get("subfolder", ""), item.get("type", "temp")) for item in data.get("items", [])]
+    return web.json_response({"mtimes": [p.stat().st_mtime if p else None for p in paths]})
 # --- end local patch ---
 
 
+# Save API route (saves to folder directly, not /selects)
 @PromptServer.instance.routes.post("/vewd/save")
 async def save_images(request):
     try:
@@ -580,9 +554,6 @@ async def save_images(request):
         save_dir = Path(folder)
         save_dir.mkdir(parents=True, exist_ok=True)
 
-        temp_dir = folder_paths.get_temp_directory()
-        output_dir = folder_paths.get_output_directory()
-        input_dir = folder_paths.get_input_directory()
         count = 0
 
         # --- Local patch: name saved files prefix_NNN (no seed in filename) ---
@@ -616,13 +587,10 @@ async def save_images(request):
                 source_type = img_info.get("type", "temp")
                 seed = img_info.get("seed")
 
-            type_dirs = {"temp": temp_dir, "output": output_dir, "input": input_dir}
-            base_dir = type_dirs.get(source_type, temp_dir)
-            src_path = Path(base_dir) / subfolder / filename if subfolder else Path(base_dir) / filename
-            if not src_path.exists():
-                src_path = Path(folder) / filename
+            # Local patch: contained lookup; the fallback is a file already saved to `folder`
+            src_path = resolve_media(filename, subfolder, source_type) or Path(folder) / Path(filename).name
 
-            if src_path.exists():
+            if src_path.is_file():
                 orig_ext = Path(filename).suffix.lower()
                 if orig_ext in BINARY_EXTS:
                     save_ext = orig_ext
@@ -822,22 +790,9 @@ async def get_waveform(request):
         if cache_path.exists():
             return web.Response(body=cache_path.read_bytes(), content_type="image/png")
 
-        # Find source audio
-        type_dirs = {
-            "temp": folder_paths.get_temp_directory(),
-            "output": folder_paths.get_output_directory(),
-            "input": folder_paths.get_input_directory(),
-        }
-        base_dir = type_dirs.get(source_type, folder_paths.get_temp_directory())
-        audio_path = Path(base_dir) / subfolder / filename if subfolder else Path(base_dir) / filename
-
-        if not audio_path.exists():
-            # Try alternate location
-            alt_type = "output" if source_type == "temp" else "temp"
-            alt_dir = type_dirs.get(alt_type, folder_paths.get_temp_directory())
-            audio_path = Path(alt_dir) / subfolder / filename if subfolder else Path(alt_dir) / filename
-
-        if not audio_path.exists():
+        # Local patch: contained lookup
+        audio_path = resolve_media(filename, subfolder, source_type)
+        if audio_path is None:
             return web.json_response({"error": "File not found"}, status=404)
 
         img = generate_waveform(audio_path, width=800, height=200)
@@ -870,17 +825,18 @@ async def find_latest(request):
         if not prefix:
             return web.json_response({"error": "Missing prefix"}, status=400)
 
-        output_dir = Path(folder_paths.get_output_directory())
+        output_dir = Path(folder_paths.get_output_directory()).resolve()
         # prefix could be "ace-step/text2music" → search in output/ace-step/ for text2music*
         if "/" in prefix:
             parts = prefix.rsplit("/", 1)
-            search_dir = output_dir / parts[0]
+            search_dir = (output_dir / parts[0]).resolve()
             file_prefix = parts[1]
         else:
             search_dir = output_dir
             file_prefix = prefix
 
-        if not search_dir.exists():
+        # Local patch: keep the search inside the output folder
+        if not search_dir.is_relative_to(output_dir) or not search_dir.is_dir():
             return web.json_response({"error": "Directory not found"}, status=404)
 
         # Find newest file matching prefix
