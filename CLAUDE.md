@@ -25,9 +25,11 @@ There are **two independent mechanisms**, and confusing them causes most bugs:
    (`folderInput.value`, `prefixInput.value`) — the Python `folder`/`filename_prefix`
    params are only defaults that seed those fields. There is no manual export button.
 
-With nothing wired into `input`, the passthrough is the grid selection: the frontend
-syncs it to the server's stores on every `/prompt` POST, and `process()` loads it only
-when the prompt graph links Vewd's output to a consumer. An unconnected Vewd loads nothing.
+With nothing wired into `input`, the passthrough is the grid selection. The frontend's
+`/prompt` wrapper writes it into the queued prompt as Vewd's `selected_media` input, but
+only when that prompt links Vewd's output to a consumer; `process()` loads it with
+`load_selection`. An unconnected Vewd loads nothing. A selected splat outputs the splat
+viewer's last screenshot, the one piece of state the server keeps (`/vewd/screenshot`).
 
 So: to change *what shows in the grid* → frontend listener. To change *how files are
 named/written* → the HTTP route handlers in `nodes.py`. To change *the passthrough
@@ -51,8 +53,11 @@ There is a single global grid widget (`globalVewdWidget`); multiple Vewd nodes s
   widget values aren't set yet — do **not** cache them there. Keep a live `node` reference
   (`widget._node`) and read `node.id` / widget values at event time.
 - The widgets `folder`, `filename_prefix`, `selected_media` are spliced out of
-  `node.widgets` in `nodeCreated` and rendered as DOM inputs instead. Because they're
-  spliced, they are never saved in the workflow.
+  `node.widgets` in `nodeCreated`, so they are never saved in the workflow: a saved Vewd
+  node's `widgets_values` is `[max_frames, capture, <DOM widget>]`. Tools that map
+  `widgets_values` onto the schema by position misread it. The comfy CLI's conversion
+  gives `folder=0`, `filename_prefix="input"`, `max_frames=""` and resets `capture` to
+  `auto`, so run and edit workflows that contain Vewd from the frontend.
 - **Per-node state goes in `node.properties`, never localStorage keyed by `node.id`.**
   `node.id` is unassigned in `nodeCreated`, so upstream's `vewd_${node.id}` key was one
   key shared by every Vewd node in every workflow. Folder, prefix and the auto/lock
@@ -91,11 +96,12 @@ There is a single global grid widget (`globalVewdWidget`); multiple Vewd nodes s
   back as blank tiles.
 - Two Vewd nodes still feed the one global grid and share `vewd_state` in localStorage;
   per-node grids would need per-node routing in the listener and per-node persisted state.
-- Save naming: `/vewd/save` writes `prefix_NNN.ext` (seed kept in PNG metadata, not the
-  name). `/vewd/export` (heart → `selects/`) writes `prefix_seed_NNN.ext`, or
-  `prefix_<source stem>.ext` without a seed. Numbered names continue from the files
-  already in the folder. Save and export keep the source extension (wav/flac/ogg/aac become mp3) and return
-  `skipped` for sources they can't find, which the save toast reports.
+- Save naming (`copy_selection`, shared by both routes): `/vewd/save` writes
+  `prefix_NNN.ext` (seed kept in PNG metadata, not the name). `/vewd/export`
+  (heart → `selects/`) writes `prefix_seed_NNN.ext`, or `prefix_<source stem>.ext`
+  without a seed. Numbered names continue from the files already in the folder; an empty
+  folder means `output/vewd`. Both keep the source extension (wav/flac/ogg/aac become
+  mp3) and return `skipped` for sources they can't find, which the save toast reports.
 - Auto-export remembers what it sent (`state.exported`, persisted in `vewd_state`) and
   exports only hearts it hasn't sent yet.
 - Every client-supplied filename/subfolder/type is resolved by `resolve_media` in
@@ -104,4 +110,4 @@ There is a single global grid widget (`globalVewdWidget`); multiple Vewd nodes s
 ## Verifying changes
 No automated tests for the node UI. After editing, restart ComfyUI and run a workflow;
 watch the server console for `[Vewd]` logs and the browser console for `[Vewd]` warnings.
-`todo.md` tracks planned work (e.g. selection-driven triggerable output).
+`todo.md` tracks planned work (a button that sends the selection downstream).
