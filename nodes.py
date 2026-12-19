@@ -475,6 +475,24 @@ class Vewd:
         return result
 
 
+# --- Local patch: numbered names and kept extensions for save/export ---
+# Continue numbering from the highest existing {pfx}_NNN{ext} in `directory`, so a
+# later save or export never overwrites an earlier one. `counters` spans one request.
+def next_number(directory, pfx, ext, counters):
+    key = (pfx, ext)
+    if key not in counters:
+        pat = re.compile(re.escape(pfx) + r"_(\d+)" + re.escape(ext) + r"$", re.IGNORECASE)
+        counters[key] = max((int(m.group(1)) for f in directory.iterdir() if (m := pat.match(f.name))), default=0)
+    counters[key] += 1
+    return counters[key]
+
+
+def save_ext_for(filename):
+    ext = Path(filename).suffix.lower()
+    return ".mp3" if ext in AUDIO_CONVERT_TO_MP3 else (ext or ".png")
+# --- end local patch ---
+
+
 # Export API route
 @PromptServer.instance.routes.post("/vewd/export")
 async def export_selects(request):
@@ -492,14 +510,16 @@ async def export_selects(request):
         selects_dir.mkdir(parents=True, exist_ok=True)
 
         count = 0
-        debug = []
+        skipped = []
+        counters = {}
 
-        for i, img_info in enumerate(images):
+        for img_info in images:
             # Support both old format (string) and new format (object with source info)
             if isinstance(img_info, str):
                 filename = img_info
                 subfolder = ""
                 source_type = "temp"
+                seed = None
             else:
                 filename = img_info.get("filename", "")
                 subfolder = img_info.get("subfolder", "")
@@ -508,20 +528,12 @@ async def export_selects(request):
 
             # Local patch: contained lookup; the fallback is a file already saved to `folder`
             src_path = resolve_media(filename, subfolder, source_type) or Path(folder) / Path(filename).name
-            tried = [filename]
 
             if src_path.is_file():
-                orig_ext = Path(filename).suffix.lower()
-                if orig_ext in BINARY_EXTS:
-                    save_ext = orig_ext
-                elif orig_ext in AUDIO_CONVERT_TO_MP3:
-                    save_ext = ".mp3"
-                elif orig_ext in MEDIA_EXTS:
-                    save_ext = orig_ext
-                else:
-                    save_ext = ".png"
+                # Local patch: keep the extension; seeded names continue {prefix}_{seed}_NNN
+                save_ext = save_ext_for(filename)
                 if seed:
-                    new_name = f"{prefix}_{seed}_{i + 1:03d}{save_ext}"
+                    new_name = f"{prefix}_{seed}_{next_number(selects_dir, f'{prefix}_{seed}', save_ext, counters):03d}{save_ext}"
                 else:
                     orig_stem = Path(filename).stem
                     new_name = f"{prefix}_{orig_stem}{save_ext}"
@@ -529,9 +541,9 @@ async def export_selects(request):
                 copy_with_metadata(src_path, dst_path, seed)
                 count += 1
             else:
-                debug.append({"filename": filename, "type": source_type, "subfolder": subfolder, "tried": tried})
+                skipped.append(filename)
 
-        return web.json_response({"success": True, "count": count, "folder": str(selects_dir), "debug": debug})
+        return web.json_response({"success": True, "count": count, "skipped": skipped, "folder": str(selects_dir)})
 
     except Exception as e:
         return web.json_response({"success": False, "error": str(e)})
@@ -565,25 +577,9 @@ async def save_images(request):
         save_dir.mkdir(parents=True, exist_ok=True)
 
         count = 0
-
-        # --- Local patch: name saved files prefix_NNN (no seed in filename) ---
-        # Continue numbering from the highest existing {prefix}_NNN{ext} in the folder.
-        # The seed is still embedded in PNG metadata via copy_with_metadata below.
-        prefix_counters = {}
-
-        def next_number(pfx, ext):
-            key = (pfx, ext)
-            if key not in prefix_counters:
-                pat = re.compile(re.escape(pfx) + r"_(\d+)" + re.escape(ext) + r"$", re.IGNORECASE)
-                highest = 0
-                for f in save_dir.glob(f"{pfx}_*{ext}"):
-                    m = pat.match(f.name)
-                    if m:
-                        highest = max(highest, int(m.group(1)))
-                prefix_counters[key] = highest
-            prefix_counters[key] += 1
-            return prefix_counters[key]
-        # --- end local patch ---
+        skipped = []
+        # Local patch: name saved files prefix_NNN; the seed stays in PNG metadata
+        counters = {}
 
         for img_info in images:
             if isinstance(img_info, str):
@@ -601,22 +597,15 @@ async def save_images(request):
             src_path = resolve_media(filename, subfolder, source_type) or Path(folder) / Path(filename).name
 
             if src_path.is_file():
-                orig_ext = Path(filename).suffix.lower()
-                if orig_ext in BINARY_EXTS:
-                    save_ext = orig_ext
-                elif orig_ext in AUDIO_CONVERT_TO_MP3:
-                    save_ext = ".mp3"
-                elif orig_ext in MEDIA_EXTS:
-                    save_ext = orig_ext
-                else:
-                    save_ext = ".png"
-                # Local patch: prefix_NNN naming (seed kept in PNG metadata, not filename)
-                new_name = f"{prefix}_{next_number(prefix, save_ext):03d}{save_ext}"
+                save_ext = save_ext_for(filename)
+                new_name = f"{prefix}_{next_number(save_dir, prefix, save_ext, counters):03d}{save_ext}"
                 dst_path = save_dir / new_name
                 copy_with_metadata(src_path, dst_path, seed)
                 count += 1
+            else:
+                skipped.append(filename)
 
-        return web.json_response({"success": True, "count": count, "folder": str(save_dir)})
+        return web.json_response({"success": True, "count": count, "skipped": skipped, "folder": str(save_dir)})
 
     except Exception as e:
         return web.json_response({"success": False, "error": str(e)})
