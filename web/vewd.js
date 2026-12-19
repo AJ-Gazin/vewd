@@ -537,9 +537,10 @@ function createVewdWidget(node) {
         item.className = "vewd-item";
 
         if (type === "video") {
-            item.innerHTML = `<video src="${src}" muted playsinline preload="auto"></video><div class="media-icon">▶</div>`;
+            item.innerHTML = `<video src="${src}" muted playsinline preload="metadata"></video><div class="media-icon">▶</div>`;
             const vid = item.querySelector("video");
-            vid.addEventListener("loadeddata", () => { vid.currentTime = 0.1; });
+            // Local patch: a tile fetches metadata and the one frame it shows, not the whole file
+            vid.addEventListener("loadedmetadata", () => { vid.currentTime = 0.1; });
         } else if (type === "audio") {
             // Generate waveform client-side via Web Audio API
             item.innerHTML = `<div class="audio-icon">♪</div><audio src="${src}"></audio>`;
@@ -664,6 +665,31 @@ function createVewdWidget(node) {
         }).catch(e => console.warn("[Vewd] Image info clear failed:", e));
     }
 
+    function sendScreenshot(dataUrl) {
+        if (isCloud) return;
+        api.fetchApi("/vewd/screenshot", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ image: dataUrl, node_id: String(getNodeId()) })
+        }).catch(e => console.warn("[Vewd] Screenshot upload failed:", e));
+    }
+
+    // Screenshots from this widget's splat viewer iframes. Local patch: registered
+    // once per widget (not on every update), and only messages from those iframes count.
+    window.addEventListener("message", (event) => {
+        if (event.data?.type !== "SCREENSHOT" || !event.data.image) return;
+        if (![...previewArea.querySelectorAll("iframe.splat-viewer")].some(f => f.contentWindow === event.source)) return;
+        sendScreenshot(event.data.image);
+        // Save camera state on the current splat item
+        if (event.data.cameraState && state.focusIndex >= 0) {
+            const media = state.images[state.focusIndex];
+            if (media && media.type === "splat") {
+                if (!media.sourceInfo) media.sourceInfo = {};
+                media.sourceInfo.cameraState = event.data.cameraState;
+            }
+        }
+    });
+
     function update() {
         state.images.forEach((img, i) => {
             img.el.classList.toggle("selected", state.selected.has(i));
@@ -721,52 +747,16 @@ function createVewdWidget(node) {
             return content + `<span class="pane-heart">❤</span>`;
         }
 
-        // Upload the currently viewed preview as IMAGE output for downstream nodes
-        function uploadPreviewAsOutput(pane, media) {
-            if (isCloud) return; // cloud uses widget passthrough
-            if (media.type === "splat") return; // handled via postMessage
-            // Fetch the source image/video-frame as blob to avoid canvas taint issues
-            fetch(media.src)
-                .then(r => r.blob())
-                .then(blob => {
-                    const reader = new FileReader();
-                    reader.onload = () => sendScreenshot(reader.result);
-                    reader.readAsDataURL(blob);
-                })
-                .catch(e => console.warn("[Vewd] Preview upload failed:", e));
-        }
-
-        function sendScreenshot(dataUrl) {
-            if (isCloud) return;
-            api.fetchApi("/vewd/screenshot", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ image: dataUrl, node_id: String(getNodeId()) })
-            }).catch(e => console.warn("[Vewd] Screenshot upload failed:", e));
-        }
-
-        // Listen for screenshot messages from splat viewer iframe
-        window.addEventListener("message", (event) => {
-            if (event.data?.type === "SCREENSHOT" && event.data.image) {
-                sendScreenshot(event.data.image);
-                // Save camera state on the current splat item
-                if (event.data.cameraState && state.focusIndex >= 0) {
-                    const media = state.images[state.focusIndex];
-                    if (media && media.type === "splat") {
-                        if (!media.sourceInfo) media.sourceInfo = {};
-                        media.sourceInfo.cameraState = event.data.cameraState;
-                    }
-                }
-            }
-        });
-
         function setupPane(pane, imgIndex, paneIdx) {
-            pane.innerHTML = renderPreview(state.images[imgIndex]);
+            const media = state.images[imgIndex];
             pane.classList.toggle("pane-tagged", state.tagged.has(imgIndex));
+            // Local patch: a pane already showing this item is kept as is, so a heart
+            // or a filter change doesn't restart a playing video or audio clip.
+            if (pane._media === media) return;
+            pane._media = media;
+            pane.innerHTML = renderPreview(media);
             pane.onclick = (e) => { e.stopPropagation(); activePaneIndex = paneIdx; updatePaneHighlight(); };
             pane.ondblclick = (e) => { e.stopPropagation(); toggleFullscreen(); };
-
-            const media = state.images[imgIndex];
 
             // For splat type, fetch PLY data and send to iframe
             if (media.type === "splat") {
@@ -798,13 +788,10 @@ function createVewdWidget(node) {
                     }, { once: true });
                 }
             } else if (media.type === "video") {
-                // For video, send file info for full-frame extraction + screenshot fallback
+                // For video, send file info for full-frame extraction
                 const el = pane.querySelector("video");
                 if (el) {
-                    el.addEventListener("loadeddata", () => {
-                        sendVideoInfo(media);
-                        uploadPreviewAsOutput(pane, media);
-                    }, { once: true });
+                    el.addEventListener("loadeddata", () => sendVideoInfo(media), { once: true });
                 }
             } else if (media.type === "image") {
                 // For images, send file info for direct-from-disk loading
@@ -860,12 +847,14 @@ function createVewdWidget(node) {
             previewArea.classList.add("single");
             setupPane(panes[0], sel[0], 0);
             panes[1].innerHTML = "";
+            panes[1]._media = null;
             panes[1].classList.remove("pane-tagged");
             activePaneIndex = -1;
         } else {
             previewArea.classList.add("single");
             panes[0].innerHTML = "";
             panes[1].innerHTML = "";
+            panes[0]._media = panes[1]._media = null;
             panes[0].classList.remove("pane-tagged");
             panes[1].classList.remove("pane-tagged");
             activePaneIndex = -1;
@@ -1333,9 +1322,10 @@ function createVewdWidget(node) {
                 }
 
                 if (saved.type === "video") {
-                    item.innerHTML = `<video src="${src}" muted playsinline preload="auto"></video><div class="media-icon">▶</div>`;
+                    item.innerHTML = `<video src="${src}" muted playsinline preload="metadata"></video><div class="media-icon">▶</div>`;
                     const vid = item.querySelector("video");
-                    vid.addEventListener("loadeddata", () => { vid.currentTime = 0.1; });
+                    // Local patch: a tile fetches metadata and the one frame it shows, not the whole file
+                    vid.addEventListener("loadedmetadata", () => { vid.currentTime = 0.1; });
                     vid.addEventListener("error", () => tryFallback(vid, "video"), { once: true });
                 } else if (saved.type === "audio") {
                     const baseName = saved.filename.split('/').pop().split('\\').pop();
