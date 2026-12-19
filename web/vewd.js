@@ -1320,6 +1320,10 @@ function createVewdWidget(node) {
                 }
             }
 
+            // Local patch: tiles from a run that finished during the await above are
+            // already at the front; restored tiles go after them, with tags offset.
+            const base = state.images.length;
+
             data.images.forEach(saved => {
                 const item = document.createElement("div");
                 item.className = "vewd-item";
@@ -1414,7 +1418,7 @@ function createVewdWidget(node) {
             });
 
             // Restore tagged set
-            state.tagged = new Set(data.tagged || []);
+            (data.tagged || []).forEach(i => state.tagged.add(i + base));
 
             // Repopulate seenImages
             if (data.seen) {
@@ -1422,14 +1426,15 @@ function createVewdWidget(node) {
             }
             (data.exported || []).forEach(k => state.exported.add(k)); // Local patch: auto-export bookkeeping
 
-            // Select first image
-            if (state.images.length > 0) {
+            // Select first image, unless a newer tile already holds the selection
+            if (base === 0 && state.images.length > 0) {
                 state.selected.add(0);
                 state.focusIndex = 0;
             }
 
             update();
-            if (pruned) persistState();
+            // Tiles added during the await persisted a state without the restored ones
+            if (pruned || base > 0) persistState();
             console.log(`[Vewd] Restored ${state.images.length} images, ${state.tagged.size} tagged`);
         } catch (e) {
             console.warn("[Vewd] Failed to restore state:", e);
