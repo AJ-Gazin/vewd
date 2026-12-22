@@ -104,6 +104,19 @@ style.textContent = `
         font-size: 14px;
         text-shadow: 0 0 2px rgba(0,0,0,0.8);
     }
+    /* Local patch: saved tiles dim, so the unsaved ones stand out */
+    .vewd-item.saved > :is(img, video, .audio-icon, .model-icon, .splat-icon) { opacity: 0.35; }
+    .vewd-item.saved::before {
+        content: "✓";
+        position: absolute;
+        bottom: 3px;
+        right: 5px;
+        z-index: 1;
+        color: #fff;
+        font-size: 14px;
+        font-weight: 700;
+        text-shadow: 0 0 2px rgba(0,0,0,0.8);
+    }
     .vewd-item.hidden { display: none; }
     .vewd-item img, .vewd-item video { width: 100%; height: 100%; object-fit: cover; }
     .vewd-item .audio-icon, .vewd-item .model-icon, .vewd-item .splat-icon {
@@ -657,6 +670,7 @@ function createVewdWidget(node) {
         state.images.forEach((img, i) => {
             img.el.classList.toggle("selected", state.selected.has(i));
             img.el.classList.toggle("tagged", state.tagged.has(i));
+            img.el.classList.toggle("saved", !!img.savedAt); // Local patch: saved marker
             const typeMatch = state.typeFilter === "all" || img.type === state.typeFilter || (state.typeFilter === "model" && img.type === "splat");
             const tagMatch = !state.filterOn || state.tagged.has(i);
             img.el.classList.toggle("hidden", !typeMatch || !tagMatch);
@@ -912,6 +926,15 @@ function createVewdWidget(node) {
         persistState();
     }
 
+    // Local patch: mark the tiles a save or export wrote. `skipped` holds the filenames
+    // the server couldn't find.
+    function markSaved(items, skipped = []) {
+        const savedAt = Date.now() / 1000;
+        items.forEach(img => { if (!skipped.includes(img.filename)) img.savedAt = savedAt; });
+        update();
+        persistState();
+    }
+
     async function saveImages() {
         if (isCloud) return;
         const toSave = state.selected.size > 0
@@ -943,6 +966,7 @@ function createVewdWidget(node) {
             });
             const data = await res.json();
             if (data.success) {
+                markSaved(toSave, data.skipped);
                 // Local patch: report what was written; the server skips files it can't find
                 const missing = data.skipped?.length || 0;
                 if (data.count === 0) {
@@ -1020,6 +1044,7 @@ function createVewdWidget(node) {
             });
             const data = await res.json();
             if (!data.success) throw new Error(data.error);
+            markSaved(toExport, data.skipped);
             if (data.skipped?.length) showToast(`Export: ${data.skipped.length} file${data.skipped.length > 1 ? "s" : ""} not found`);
         } catch (e) {
             // Unmark, so the next heart retries them
@@ -1139,7 +1164,8 @@ function createVewdWidget(node) {
                     filename: img.filename,
                     type: img.type,
                     sourceInfo: img.sourceInfo || null,
-                    thumbnail: img.thumbnail || null
+                    thumbnail: img.thumbnail || null,
+                    savedAt: img.savedAt || null // Local patch: saved marker
                 })),
                 tagged: [...state.tagged],
                 // Local patch: only keys of items still in the grid, so the list stays bounded
@@ -1177,6 +1203,8 @@ function createVewdWidget(node) {
                     checkable.forEach(([saved, i], k) => {
                         const want = saved.sourceInfo?.mtime;
                         if (mtimes[k] == null || (want != null && mtimes[k] !== want)) gone.add(i);
+                        // A file written after the save reuses the name of the one that was saved
+                        else if (mtimes[k] > saved.savedAt) saved.savedAt = null;
                     });
                     if (gone.size) {
                         const newIndex = new Map();
@@ -1283,7 +1311,7 @@ function createVewdWidget(node) {
 
                 item.ondblclick = (e) => { e.stopPropagation(); toggleFullscreen(); };
                 grid.appendChild(item);
-                state.images.push({ src, filename: saved.filename, type: saved.type, el: item, sourceInfo: saved.sourceInfo, thumbnail: saved.thumbnail || null });
+                state.images.push({ src, filename: saved.filename, type: saved.type, el: item, sourceInfo: saved.sourceInfo, thumbnail: saved.thumbnail || null, savedAt: saved.savedAt || null });
             });
 
             // Bind click handlers

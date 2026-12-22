@@ -109,6 +109,9 @@ screen (`vewdNodes()`, subgraph interiors included) when the event arrives.
   mp3) and return `skipped` for sources they can't find, which the save toast reports.
 - Auto-export remembers what it sent (`state.exported`, persisted in `vewd_state`) and
   exports only hearts it hasn't sent yet.
+- Saved marker: tiles written by a save or an auto-export dim and get a ✓ (`markSaved`).
+  Each item keeps `savedAt`, not a flag, so `restoreState` can drop the mark when the file
+  under that name was written after the save. Browser downloads don't mark tiles.
 - Every client-supplied filename/subfolder/type is resolved by `resolve_media` in
   `nodes.py`, which keeps the lookup inside ComfyUI's temp/output/input folders.
 
